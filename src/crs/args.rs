@@ -510,6 +510,7 @@ pub struct RunArgs {
     #[command(flatten)]
     pub container_options: RunContainerCreateOptions,
     pub image: String,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
 

@@ -420,7 +420,16 @@ impl RuntimeServiceImpl {
             namespace_options.as_ref().map(|options| options.network),
             Some(mode) if mode == NamespaceMode::Node as i32
         );
-        let local_network = if matches!(owner, ContainerOwner::Local { .. }) && !host_network {
+        let uses_microvm_network = self
+            .config
+            .runtime_configs
+            .get(runtime_handler)
+            .map(|runtime_config| runtime_config.backend == "cloud-hypervisor")
+            .unwrap_or(false);
+        let local_network = if matches!(owner, ContainerOwner::Local { .. })
+            && !host_network
+            && !uses_microvm_network
+        {
             Some(
                 self.setup_local_container_network(
                     &container_id,
@@ -554,6 +563,16 @@ impl RuntimeServiceImpl {
             pod_state: pod_state.as_ref(),
             default_runtime: &self.config.runtime,
         });
+        if !runtime_handler.trim().is_empty() {
+            stored_annotations.insert(
+                CRIO_RUNTIME_HANDLER_ANNOTATION.to_string(),
+                runtime_handler.to_string(),
+            );
+            stored_annotations.insert(
+                CONTAINERD_RUNTIME_HANDLER_ANNOTATION.to_string(),
+                runtime_handler.to_string(),
+            );
+        }
 
         // 挂载信息转换
         let mut runtime_mounts =
