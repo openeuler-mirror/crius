@@ -922,6 +922,14 @@ impl RuntimeServiceImpl {
                     })
                 })
                 .await;
+            if let Err(status) = write_bundle_result {
+                self.cleanup_local_container_network_from_state(
+                    &container_id,
+                    Some(&container_state),
+                )
+                .await;
+                return Err(status);
+            }
             
             let prepared_rootfs =
                 prepared_rootfs.expect("prepared rootfs exists when OCI context is used");
@@ -944,6 +952,14 @@ impl RuntimeServiceImpl {
                     })
                 })
                 .await;
+            if let Err(status) = create_task_result {
+                self.cleanup_local_container_network_from_state(
+                    &container_id,
+                    Some(&container_state),
+                )
+                .await;
+                return Err(status);
+            }
         } else {
             let runtime = self.runtime.clone();
             let requested_container_id = container_id.clone();
@@ -962,6 +978,14 @@ impl RuntimeServiceImpl {
                     })
                 })
                 .await;
+            if let Err(status) = create_result {
+                self.cleanup_local_container_network_from_state(
+                    &container_id,
+                    Some(&container_state),
+                )
+                .await;
+                return Err(status);
+            }
         }
 
         let created_id = container_id.clone();

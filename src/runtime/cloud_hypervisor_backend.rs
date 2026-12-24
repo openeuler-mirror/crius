@@ -19,7 +19,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::os::unix::process::ExitStatusExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -47,6 +47,9 @@ const BASE_DISK_CMDLINE: &str =
     "console=ttyS0 root=/dev/vda rw rootfstype=ext4 init=/crius-init panic=1 loglevel=3";
 const DEFAULT_VCPUS: u8 = 1;
 const DEFAULT_MEMORY_MB: u64 = 1024;
+const DEFAULT_CPU_PERIOD_US: i64 = 100_000;
+const MIN_MEMORY_MB: u64 = 64;
+const MAX_VCPUS: u8 = 64;
 const DEFAULT_STATE_DIR_NAME: &str = "cloud-hypervisor";
 const DEFAULT_LOG_FILE_NAME: &str = "cloud-hypervisor.log";
 const DEFAULT_SERIAL_FILE_NAME: &str = "serial.log";
@@ -167,6 +170,12 @@ struct CloudHypervisorTaskState {
     created_at_unix_ms: u64,
     started_at_unix_ms: Option<u64>,
     stopped_at_unix_ms: Option<u64>,
+    #[serde(default)]
+    vcpus: Option<u8>,
+    #[serde(default)]
+    memory_mb: Option<u64>,
+    #[serde(default)]
+    cpuset_cpus: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -323,6 +332,8 @@ impl CloudHypervisorBackend {
 
     fn hypervisor_command(&self, state: &CloudHypervisorTaskState) -> Command {
         let disk_backed = state.rootfs_image.is_some();
+        let vcpus = state.vcpus.unwrap_or(self.options.default_vcpus);
+        let memory_mb = state.memory_mb.unwrap_or(self.options.default_memory_mb);
         let mut command = Command::new(&self.runtime_path);
         command
             .arg("--api-socket")
@@ -344,9 +355,9 @@ impl CloudHypervisorBackend {
             .arg("--cmdline")
             .arg(self.kernel_cmdline(disk_backed))
             .arg("--cpus")
-            .arg(format!("boot={}", self.options.default_vcpus))
+            .arg(format!("boot={vcpus}"))
             .arg("--memory")
-            .arg(format!("size={}M", self.options.default_memory_mb))
+            .arg(format!("size={memory_mb}M"))
             .arg("--serial")
             .arg(format!("file={}", state.serial_file.display()))
             .arg("--console")
@@ -356,6 +367,7 @@ impl CloudHypervisorBackend {
 
     fn spawn_hypervisor(&self, state: &CloudHypervisorTaskState) -> Result<Child> {
         let mut command = self.hypervisor_command(state);
+        apply_state_cpuset(&mut command, state)?;
         command.stdin(Stdio::null());
         let log_file = self
             .options
@@ -653,6 +665,8 @@ impl TaskController for CloudHypervisorBackend {
         if self.read_state(container_id)?.is_some() {
             bail!("cloud-hypervisor task {container_id} already exists");
         }
+        let resolved_vm_resources =
+            resolve_vm_resources(config.linux_resources.as_ref(), &self.options)?;
 
         let state_dir = self.task_dir(container_id);
         fs::create_dir_all(&state_dir).with_context(|| {
@@ -726,6 +740,9 @@ impl TaskController for CloudHypervisorBackend {
             created_at_unix_ms: now_unix_ms(),
             started_at_unix_ms: None,
             stopped_at_unix_ms: None,
+            vcpus: Some(resolved_vm_resources.vcpus),
+            memory_mb: Some(resolved_vm_resources.memory_mb),
+            cpuset_cpus: resolved_vm_resources.cpuset_cpus,
         };
         self.write_state(&state)?;
         Ok(state.state_dir.to_string_lossy().into_owned())
@@ -968,11 +985,15 @@ impl TaskController for CloudHypervisorBackend {
             created_at_unix_ms: now_unix_ms(),
             started_at_unix_ms: Some(now_unix_ms()),
             stopped_at_unix_ms: None,
+            vcpus: state.vcpus,
+            memory_mb: state.memory_mb,
+            cpuset_cpus: state.cpuset_cpus.clone(),
         };
 
         let result = (|| -> Result<ExecCaptureResult> {
             build_initramfs_archive(&rootfs_dir, &exec_cpio)?;
             let mut command = self.hypervisor_command(&exec_state);
+            apply_state_cpuset(&mut command, &exec_state)?;
             command.stdin(Stdio::null());
             let log = OpenOptions::new()
                 .create(true)
@@ -1331,17 +1352,13 @@ fn render_init_script(
         .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ");
-    script.push_str("rm -f /tmp/.crius-rc\n");
+    script.push_str("set -o pipefail 2>/dev/null || :\n");
     script.push_str("(\n");
     script.push_str(&format!("  {}\n", command_line));
-    script.push_str("  echo $? > /tmp/.crius-rc\n");
     script.push_str(") 2>&1 | while IFS= read -r __line || [ -n \"$__line\" ]; do\n");
     script.push_str("  printf '<2>CRIUS_OUT:%s\\n' \"$__line\" > /dev/kmsg\n");
     script.push_str("done\n");
-    script.push_str("__crius_rc=1\n");
-    script.push_str("if [ -f /tmp/.crius-rc ]; then\n");
-    script.push_str("  read __crius_rc < /tmp/.crius-rc 2>/dev/null || __crius_rc=1\n");
-    script.push_str("fi\n");
+    script.push_str("__crius_rc=$?\n");
     script.push_str("printf '<2>CRIUS_EXIT:%s\\n' \"$__crius_rc\" > /dev/kmsg\n");
     script.push_str("while :; do sleep 60; done\n");
     script
@@ -1597,6 +1614,137 @@ fn broadcast_attach_output(shared: &SharedRuntimeState, container_id: &str, payl
     }
     let frame = encode_attach_output_frame(ATTACH_PIPE_STDOUT, &data);
     streams.retain_mut(|stream| stream.write_all(&frame).is_ok());
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedVmResources {
+    vcpus: u8,
+    memory_mb: u64,
+    cpuset_cpus: Option<String>,
+}
+
+fn resolve_vm_resources(
+    resources: Option<&LinuxContainerResources>,
+    options: &CloudHypervisorBackendOptions,
+) -> Result<ResolvedVmResources> {
+    let mut resolved = ResolvedVmResources {
+        vcpus: options.default_vcpus,
+        memory_mb: options.default_memory_mb,
+        cpuset_cpus: None,
+    };
+    let Some(resources) = resources else {
+        return Ok(resolved);
+    };
+    if resources.memory_limit_in_bytes > 0 {
+        const MIB: u64 = 1024 * 1024;
+        let bytes = u64::try_from(resources.memory_limit_in_bytes)
+            .map_err(|_| anyhow::anyhow!("invalid container memory limit"))?;
+        let memory_mb = (bytes + MIB - 1) / MIB;
+        if memory_mb < MIN_MEMORY_MB {
+            bail!(
+                "container memory limit {} bytes is too small for microvm (minimum {} MiB)",
+                resources.memory_limit_in_bytes,
+                MIN_MEMORY_MB
+            );
+        }
+        resolved.memory_mb = memory_mb;
+    }
+    if resources.cpu_quota > 0 {
+        let period = if resources.cpu_period > 0 {
+            resources.cpu_period
+        } else {
+            DEFAULT_CPU_PERIOD_US
+        };
+        let quota = resources.cpu_quota as i128;
+        let period = period as i128;
+        let vcpus = (quota + period - 1) / period;
+        if vcpus > MAX_VCPUS as i128 {
+            bail!(
+                "cpu quota/period requests {} vCPUs, exceeds microvm maximum {}",
+                vcpus,
+                MAX_VCPUS
+            );
+        }
+        resolved.vcpus = u8::try_from(vcpus.max(1)).context("invalid derived vCPU count")?;
+    }
+    let cpuset = resources.cpuset_cpus.trim();
+    if !cpuset.is_empty() {
+        parse_cpuset_cpu_list(cpuset)?;
+        resolved.cpuset_cpus = Some(cpuset.to_string());
+    }
+    if resources.cpu_shares > 0 {
+        log::debug!(
+            "cloud-hypervisor microvm: cpu_shares={} has no direct --cpus mapping; ignored",
+            resources.cpu_shares
+        );
+    }
+    Ok(resolved)
+}
+
+fn parse_cpuset_cpu_list(input: &str) -> Result<Vec<usize>> {
+    let mut cpus = Vec::new();
+    for part in input.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let start: usize = start.trim().parse().map_err(|_| {
+                anyhow::anyhow!("invalid cpuset_cpus {input:?}: invalid CPU index {:?}", start)
+            })?;
+            let end: usize = end.trim().parse().map_err(|_| {
+                anyhow::anyhow!("invalid cpuset_cpus {input:?}: invalid CPU index {:?}", end)
+            })?;
+            if start > end {
+                bail!("invalid cpuset_cpus {input:?}: range start {start} > end {end}");
+            }
+            if end - start > 1024 {
+                bail!("invalid cpuset_cpus {input:?}: CPU range too large");
+            }
+            cpus.extend(start..=end);
+        } else {
+            let cpu: usize = part.parse().map_err(|_| {
+                anyhow::anyhow!("invalid cpuset_cpus {input:?}: invalid CPU index {part:?}")
+            })?;
+            cpus.push(cpu);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    if cpus.is_empty() {
+        bail!("invalid cpuset_cpus {input:?}: no CPUs specified");
+    }
+    Ok(cpus)
+}
+
+fn apply_state_cpuset(command: &mut Command, state: &CloudHypervisorTaskState) -> Result<()> {
+    let Some(cpuset) = state
+        .cpuset_cpus
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(());
+    };
+    let cpus = parse_cpuset_cpu_list(cpuset)?;
+    unsafe {
+        command.pre_exec(move || {
+            let mut set = nix::sched::CpuSet::new();
+            for cpu in &cpus {
+                set.set(*cpu).map_err(|err| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid cpuset CPU {cpu}: {err}"),
+                    )
+                })?;
+            }
+            nix::sched::sched_setaffinity(nix::unistd::Pid::from_raw(0), &set).map_err(|err| {
+                std::io::Error::other(format!("sched_setaffinity failed: {err}"))
+            })?;
+            Ok(())
+        });
+    }
+    Ok(())
 }
 
 fn non_empty_option(name: &str, value: &str) -> Result<String> {
