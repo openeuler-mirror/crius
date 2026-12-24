@@ -13,6 +13,7 @@ message CreateLocalContainerRequest {
   string runtime_handler = 2;
   string cgroup_parent = 3;
   repeated string sysctls = 4;
+  string hostname = 5;
 }
 
 message CreateLocalContainerResponse {

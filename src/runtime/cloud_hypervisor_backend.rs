@@ -176,6 +176,12 @@ struct CloudHypervisorTaskState {
     memory_mb: Option<u64>,
     #[serde(default)]
     cpuset_cpus: Option<String>,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    env: Vec<(String, String)>,
+    #[serde(default)]
+    working_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -743,6 +749,9 @@ impl TaskController for CloudHypervisorBackend {
             vcpus: Some(resolved_vm_resources.vcpus),
             memory_mb: Some(resolved_vm_resources.memory_mb),
             cpuset_cpus: resolved_vm_resources.cpuset_cpus,
+            hostname: normalized_hostname(config.hostname.as_deref()),
+            env: config.env.clone(),
+            working_dir: config.working_dir.clone(),
         };
         self.write_state(&state)?;
         Ok(state.state_dir.to_string_lossy().into_owned())
@@ -952,7 +961,14 @@ impl TaskController for CloudHypervisorBackend {
             bail!("microvm container rootfs has no /bin/sh; exec_sync is unavailable");
         }
 
-        let script = render_init_script(command, &[], None);
+        let exec_hostname = normalized_hostname(state.hostname.as_deref());
+        write_hostname_file(&rootfs_dir, exec_hostname.as_deref())?;
+        let script = render_init_script(
+            command,
+            &state.env,
+            state.working_dir.as_deref(),
+            exec_hostname.as_deref(),
+        );
         let init_path = rootfs_dir.join("crius-init");
         let _ = fs::remove_file(&init_path);
         fs::write(&init_path, script).with_context(|| {
@@ -988,6 +1004,9 @@ impl TaskController for CloudHypervisorBackend {
             vcpus: state.vcpus,
             memory_mb: state.memory_mb,
             cpuset_cpus: state.cpuset_cpus.clone(),
+            hostname: state.hostname.clone(),
+            env: state.env.clone(),
+            working_dir: state.working_dir.clone(),
         };
 
         let result = (|| -> Result<ExecCaptureResult> {
@@ -1308,7 +1327,14 @@ fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> 
     if argv.is_empty() {
         argv.push("/bin/sh".to_string());
     }
-    let script = render_init_script(&argv, &config.env, config.working_dir.as_deref());
+    let hostname = normalized_hostname(config.hostname.as_deref());
+    write_hostname_file(rootfs_dir, hostname.as_deref())?;
+    let script = render_init_script(
+        &argv,
+        &config.env,
+        config.working_dir.as_deref(),
+        hostname.as_deref(),
+    );
     let init_path = rootfs_dir.join("crius-init");
     let _ = fs::remove_file(&init_path);
     fs::write(&init_path, script).with_context(|| {
@@ -1320,10 +1346,41 @@ fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> 
     Ok(())
 }
 
+fn normalized_hostname(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn write_hostname_file(rootfs_dir: &Path, hostname: Option<&str>) -> Result<()> {
+    let Some(hostname) = normalized_hostname(hostname) else {
+        return Ok(());
+    };
+    if hostname.len() > 64 {
+        bail!(
+            "container hostname {:?} is too long for Linux UTS hostname (max 64 bytes)",
+            hostname
+        );
+    }
+    let etc_dir = rootfs_dir.join("etc");
+    fs::create_dir_all(&etc_dir)
+        .with_context(|| format!("failed to create {}", etc_dir.display()))?;
+    let hostname_path = etc_dir.join("hostname");
+    let _ = fs::remove_file(&hostname_path);
+    fs::write(&hostname_path, format!("{hostname}\n"))
+        .with_context(|| format!("failed to write {}", hostname_path.display()))?;
+    let mut permissions = fs::metadata(&hostname_path)?.permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&hostname_path, permissions)?;
+    Ok(())
+}
+
 fn render_init_script(
     argv: &[String],
     env: &[(String, String)],
     working_dir: Option<&Path>,
+    hostname: Option<&str>,
 ) -> String {
     let mut script = String::from("#!/bin/sh\n");
     script.push_str("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n");
@@ -1346,6 +1403,16 @@ fn render_init_script(
             ));
         }
         _ => script.push_str("cd /\n"),
+    }
+    if let Some(hostname) = normalized_hostname(hostname) {
+        script.push_str(&format!("__crius_hostname={}\n", shell_quote(&hostname)));
+        script.push_str("if command -v hostname >/dev/null 2>&1; then\n");
+        script.push_str("  hostname \"$__crius_hostname\" 2>/dev/null || true\n");
+        script.push_str("elif command -v python3 >/dev/null 2>&1; then\n");
+        script.push_str("  python3 -c 'import ctypes,sys; n=sys.argv[1].encode(); libc=ctypes.CDLL(None); libc.sethostname(n,len(n))' \"$__crius_hostname\" 2>/dev/null || true\n");
+        script.push_str("elif command -v busybox >/dev/null 2>&1; then\n");
+        script.push_str("  busybox hostname \"$__crius_hostname\" 2>/dev/null || true\n");
+        script.push_str("fi\n");
     }
     let command_line = argv
         .iter()

@@ -125,12 +125,14 @@ impl RuntimeServiceImpl {
     ) -> Result<Response<crate::proto::local::v1::CreateLocalContainerResponse>, Status> {
         log::info!("CreateLocalContainer called");
         let req = request.into_inner();
+        let requested_hostname = req.hostname.trim().to_string();
         let config = req
             .config
             .ok_or_else(|| Status::invalid_argument("Container config not specified"))?;
         let runtime_handler = (!req.runtime_handler.trim().is_empty())
             .then(|| req.runtime_handler.trim().to_string());
         let mut sandbox_config = crate::proto::runtime::v1::PodSandboxConfig::default();
+        sandbox_config.hostname = requested_hostname;
         sandbox_config.linux = Some(crate::proto::runtime::v1::LinuxPodSandboxConfig {
             cgroup_parent: req.cgroup_parent,
             sysctls: req
@@ -710,7 +712,14 @@ impl RuntimeServiceImpl {
             run_as_group,
             supplemental_groups,
             hostname: if matches!(owner, ContainerOwner::Local { .. }) {
-                Some(Self::default_local_container_hostname(&container_id))
+                Some(
+                    sandbox_config
+                        .as_ref()
+                        .map(|sandbox| sandbox.hostname.trim())
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| Self::default_local_container_hostname(&container_id)),
+                )
             } else {
                 None
             },

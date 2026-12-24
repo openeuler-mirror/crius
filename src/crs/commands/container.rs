@@ -299,6 +299,7 @@ pub(crate) async fn handle_create(
                     runtime_handler: String::new(),
                     cgroup_parent: String::new(),
                     sysctls: Vec::new(),
+                    hostname: String::new(),
                 })
                 .await
                 .map_err(|status| {

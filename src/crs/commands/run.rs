@@ -62,6 +62,7 @@ struct RunPlan {
     runtime_handler: Option<String>,
     cgroup_parent: Option<String>,
     sysctls: Vec<String>,
+    hostname: Option<String>,
     container_options: ContainerCreateOptions,
 }
 
@@ -201,6 +202,7 @@ impl RunPlan {
             runtime_handler: args.pod_options.runtime_handler,
             cgroup_parent: args.pod_options.cgroup_parent,
             sysctls: args.pod_options.sysctls,
+            hostname: args.pod_options.hostname,
             container_options: run_container_options(
                 args.container_options,
                 args.stdin,
@@ -379,6 +381,7 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
                     runtime_handler: plan.runtime_handler.clone().unwrap_or_default(),
                     cgroup_parent: plan.cgroup_parent.clone().unwrap_or_default(),
                     sysctls,
+                    hostname: plan.hostname.clone().unwrap_or_default(),
                 })
                 .await
                 .map_err(|status| {
