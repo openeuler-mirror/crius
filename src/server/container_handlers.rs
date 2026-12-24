@@ -1075,7 +1075,11 @@ impl RuntimeServiceImpl {
         request: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
         let req = request.into_inner();
-        let container_id = req.container_id;
+        let container_id = match self.resolve_container_id_if_exists(&req.container_id).await? {
+            Some(container_id) => container_id,
+            None => return Err(Status::not_found("Container not found")),
+        };
+        self.ensure_container_loaded(&container_id).await?;
 
         log::info!("Starting container {}", container_id);
 

@@ -485,9 +485,13 @@ async fn run_foreground_attach(
         return Err(error);
     }
 
-    attach_task
+    let attach_outcome = attach_task
         .await
-        .map_err(|source| CliError::internal(format!("attach stream task failed: {source}")))?
+        .map_err(|source| CliError::internal(format!("attach stream task failed: {source}")))??;
+    if let Some(status) = wait_for_exited_status(client, container_id).await? {
+        return Ok(CommandResult::container_exit(status.exit_code));
+    }
+    Ok(attach_outcome)
 }
 
 async fn run_exec_sync(

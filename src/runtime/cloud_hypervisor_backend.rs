@@ -34,7 +34,7 @@ use crate::oci::spec::Spec;
 use crate::proto::runtime::v1::LinuxContainerResources;
 
 use super::backend::{
-    RuntimeBackend, RuntimeContextKind, RuntimeContextManager, TaskController,
+    ExecCaptureResult, RuntimeBackend, RuntimeContextKind, RuntimeContextManager, TaskController,
 };
 use super::{
     ContainerConfig, ContainerStatus, MountSemanticsError, RuntimeFeatureProbe,
@@ -131,6 +131,7 @@ struct SharedRuntimeState {
     tasks: Mutex<HashMap<String, Child>>,
     exit_codes: Mutex<HashMap<String, i32>>,
     attach_clients: Mutex<HashMap<String, Vec<UnixStream>>>,
+    exec_lock: Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -737,10 +738,7 @@ impl TaskController for CloudHypervisorBackend {
         let state = self.reconcile_running_state(state)?;
         match state.status {
             CloudHypervisorTaskStatus::Running => return Ok(()),
-            CloudHypervisorTaskStatus::Stopped => {
-                bail!("cloud-hypervisor task {container_id} is stopped and cannot be restarted")
-            }
-            CloudHypervisorTaskStatus::Created => {}
+            CloudHypervisorTaskStatus::Created | CloudHypervisorTaskStatus::Stopped => {}
         }
 
         let mut tasks = self.lock_tasks()?;
@@ -749,13 +747,13 @@ impl TaskController for CloudHypervisorBackend {
         })?;
         match state.status {
             CloudHypervisorTaskStatus::Running => return Ok(()),
-            CloudHypervisorTaskStatus::Stopped => {
-                bail!("cloud-hypervisor task {container_id} is stopped and cannot be restarted")
-            }
-            CloudHypervisorTaskStatus::Created => {}
+            CloudHypervisorTaskStatus::Created | CloudHypervisorTaskStatus::Stopped => {}
         }
         if tasks.contains_key(container_id) {
             bail!("cloud-hypervisor task {container_id} already has a spawned process");
+        }
+        if let Ok(mut exits) = self.shared.exit_codes.lock() {
+            exits.remove(container_id);
         }
         let _ = fs::remove_file(&state.serial_file);
         let child = self.spawn_hypervisor(&state)?;
@@ -901,11 +899,161 @@ impl TaskController for CloudHypervisorBackend {
 
     fn exec_in_container(
         &self,
-        _container_id: &str,
-        _command: &[String],
+        container_id: &str,
+        command: &[String],
         _tty: bool,
     ) -> Result<i32> {
-        bail!("cloud-hypervisor backend does not support exec_in_container")
+        Ok(self
+            .exec_capture(container_id, command, None)?
+            .exit_code)
+    }
+
+    fn exec_capture(
+        &self,
+        container_id: &str,
+        command: &[String],
+        timeout: Option<u32>,
+    ) -> Result<ExecCaptureResult> {
+        if command.is_empty() {
+            bail!("exec command must not be empty");
+        }
+        let _guard = self
+            .shared
+            .exec_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cloud-hypervisor exec lock poisoned"))?;
+        let state = self.read_state(container_id)?.ok_or_else(|| {
+            anyhow::anyhow!("cloud-hypervisor task {container_id} does not exist")
+        })?;
+        if state.rootfs_image.is_some() {
+            bail!("exec_sync is not supported for disk-backed cloud-hypervisor containers yet");
+        }
+        let rootfs_dir = state.rootfs_dir.clone().ok_or_else(|| {
+            anyhow::anyhow!("cloud-hypervisor task {container_id} has no rootfs directory")
+        })?;
+        if !rootfs_dir.join("bin/sh").exists() && !rootfs_dir.join("usr/bin/sh").exists() {
+            bail!("microvm container rootfs has no /bin/sh; exec_sync is unavailable");
+        }
+
+        let script = render_init_script(command, &[], None);
+        let init_path = rootfs_dir.join("crius-init");
+        let _ = fs::remove_file(&init_path);
+        fs::write(&init_path, script).with_context(|| {
+            format!("failed to write exec init script {}", init_path.display())
+        })?;
+        let mut permissions = fs::metadata(&init_path)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&init_path, permissions)?;
+
+        let exec_id = format!("exec-{}-{}", std::process::id(), now_unix_ms());
+        let exec_cpio = state.state_dir.join(format!("{exec_id}.cpio"));
+        let exec_serial = state.state_dir.join(format!("{exec_id}.serial.log"));
+        let exec_api_socket = state.state_dir.join(format!("{exec_id}.api.sock"));
+        let exec_log = state.state_dir.join(format!("{exec_id}.log"));
+        let exec_state_file = state.state_dir.join(format!("{exec_id}.state.json"));
+        let exec_state = CloudHypervisorTaskState {
+            id: exec_id.clone(),
+            kernel: state.kernel.clone(),
+            state_dir: state.state_dir.clone(),
+            state_file: exec_state_file.clone(),
+            rootfs_image: None,
+            initramfs: exec_cpio.clone(),
+            rootfs_dir: None,
+            serial_file: exec_serial.clone(),
+            log_path: None,
+            api_socket: exec_api_socket.clone(),
+            status: CloudHypervisorTaskStatus::Created,
+            pid: None,
+            exit_code: None,
+            created_at_unix_ms: now_unix_ms(),
+            started_at_unix_ms: Some(now_unix_ms()),
+            stopped_at_unix_ms: None,
+        };
+
+        let result = (|| -> Result<ExecCaptureResult> {
+            build_initramfs_archive(&rootfs_dir, &exec_cpio)?;
+            let mut command = self.hypervisor_command(&exec_state);
+            command.stdin(Stdio::null());
+            let log = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&exec_log)
+                .with_context(|| format!("failed to open exec log {}", exec_log.display()))?;
+            let stderr = log.try_clone()?;
+            command.stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
+            let _ = fs::remove_file(&exec_serial);
+            let mut child = command.spawn().with_context(|| {
+                format!(
+                    "failed to start cloud-hypervisor exec VM for container {container_id}"
+                )
+            })?;
+            let deadline = timeout
+                .filter(|secs| *secs > 0)
+                .map(|secs| Instant::now() + Duration::from_secs(secs as u64));
+            let mut offset = 0u64;
+            let mut pending = String::new();
+            let mut stdout = Vec::new();
+            let mut exit_code = None;
+            loop {
+                if let Ok(mut file) = File::open(&exec_serial) {
+                    if file.seek(SeekFrom::Start(offset)).is_ok() {
+                        let mut buffer = Vec::new();
+                        if file.read_to_end(&mut buffer).is_ok() {
+                            offset += buffer.len() as u64;
+                            pending.push_str(&String::from_utf8_lossy(&buffer));
+                            while let Some(pos) = pending.find('\n') {
+                                let line = pending[..pos].trim_end_matches('\r').to_string();
+                                pending.drain(..=pos);
+                                if let Some(idx) = line.find(OUTPUT_MARKER) {
+                                    stdout.extend_from_slice(
+                                        line[idx + OUTPUT_MARKER.len()..].as_bytes(),
+                                    );
+                                    stdout.push(b'\n');
+                                } else if let Some(idx) = line.find(EXIT_MARKER) {
+                                    exit_code = Some(
+                                        line[idx + EXIT_MARKER.len()..]
+                                            .trim()
+                                            .parse::<i32>()
+                                            .unwrap_or(-1),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(code) = exit_code {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(ExecCaptureResult {
+                        stdout,
+                        stderr: Vec::new(),
+                        exit_code: code,
+                    });
+                }
+                if let Ok(Some(status)) = child.try_wait() {
+                    bail!("cloud-hypervisor exec VM exited before completion: {status}");
+                }
+                if let Some(deadline) = deadline {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        bail!("exec sync timed out after {}s", timeout.unwrap_or(0));
+                    }
+                }
+                std::thread::sleep(PROCESS_POLL_INTERVAL);
+            }
+        })();
+
+        for path in [
+            exec_cpio,
+            exec_serial,
+            exec_api_socket,
+            exec_log,
+            exec_state_file,
+        ] {
+            let _ = fs::remove_file(&path);
+        }
+        result
     }
 
     fn update_container_resources(
@@ -1134,42 +1282,12 @@ fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> 
             config.image
         );
     }
-    let mut script = String::from("#!/bin/sh\n");
-    script.push_str("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n");
-    script.push_str("export HOME=/root\n");
-    for (key, value) in &config.env {
-        if key.is_empty()
-            || !key
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-        {
-            continue;
-        }
-        script.push_str(&format!("export {}={}\n", key, shell_quote(value)));
-    }
-    match config.working_dir.as_ref() {
-        Some(dir) if !dir.as_os_str().is_empty() => {
-            script.push_str(&format!("cd {} 2>/dev/null || cd /\n", shell_quote(&dir.display().to_string())));
-        }
-        _ => script.push_str("cd /\n"),
-    }
     let mut argv = config.command.clone();
     argv.extend(config.args.iter().cloned());
     if argv.is_empty() {
         argv.push("/bin/sh".to_string());
     }
-    let command_line = argv
-        .iter()
-        .map(|arg| shell_quote(arg))
-        .collect::<Vec<_>>()
-        .join(" ");
-    script.push_str(&format!("{} >/tmp/.crius-output 2>&1\n", command_line));
-    script.push_str("__crius_rc=$?\n");
-    script.push_str("while IFS= read -r __line || [ -n \"$__line\" ]; do\n");
-    script.push_str("  printf '<2>CRIUS_OUT:%s\\n' \"$__line\" > /dev/kmsg\n");
-    script.push_str("done < /tmp/.crius-output\n");
-    script.push_str("printf '<2>CRIUS_EXIT:%s\\n' \"$__crius_rc\" > /dev/kmsg\n");
-    script.push_str("while :; do sleep 60; done\n");
+    let script = render_init_script(&argv, &config.env, config.working_dir.as_deref());
     let init_path = rootfs_dir.join("crius-init");
     let _ = fs::remove_file(&init_path);
     fs::write(&init_path, script).with_context(|| {
@@ -1179,6 +1297,54 @@ fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> 
     permissions.set_mode(0o755);
     fs::set_permissions(&init_path, permissions)?;
     Ok(())
+}
+
+fn render_init_script(
+    argv: &[String],
+    env: &[(String, String)],
+    working_dir: Option<&Path>,
+) -> String {
+    let mut script = String::from("#!/bin/sh\n");
+    script.push_str("export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n");
+    script.push_str("export HOME=/root\n");
+    for (key, value) in env {
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        {
+            continue;
+        }
+        script.push_str(&format!("export {}={}\n", key, shell_quote(value)));
+    }
+    match working_dir {
+        Some(dir) if !dir.as_os_str().is_empty() => {
+            script.push_str(&format!(
+                "cd {} 2>/dev/null || cd /\n",
+                shell_quote(&dir.display().to_string())
+            ));
+        }
+        _ => script.push_str("cd /\n"),
+    }
+    let command_line = argv
+        .iter()
+        .map(|arg| shell_quote(arg))
+        .collect::<Vec<_>>()
+        .join(" ");
+    script.push_str("rm -f /tmp/.crius-rc\n");
+    script.push_str("(\n");
+    script.push_str(&format!("  {}\n", command_line));
+    script.push_str("  echo $? > /tmp/.crius-rc\n");
+    script.push_str(") 2>&1 | while IFS= read -r __line || [ -n \"$__line\" ]; do\n");
+    script.push_str("  printf '<2>CRIUS_OUT:%s\\n' \"$__line\" > /dev/kmsg\n");
+    script.push_str("done\n");
+    script.push_str("__crius_rc=1\n");
+    script.push_str("if [ -f /tmp/.crius-rc ]; then\n");
+    script.push_str("  read __crius_rc < /tmp/.crius-rc 2>/dev/null || __crius_rc=1\n");
+    script.push_str("fi\n");
+    script.push_str("printf '<2>CRIUS_EXIT:%s\\n' \"$__crius_rc\" > /dev/kmsg\n");
+    script.push_str("while :; do sleep 60; done\n");
+    script
 }
 
 fn shell_quote(value: &str) -> String {
