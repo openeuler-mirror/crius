@@ -294,16 +294,24 @@ pub(crate) async fn handle_create(
 ) -> Result<CommandResult, CliError> {
     let config = build_container_config(&args).map_err(CliError::invalid_input)?;
     let image = args.image.clone();
+    let runtime_handler = args
+        .runtime_handler
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let container_id = args.id.clone().unwrap_or_default().trim().to_string();
     let mut local = client.local()?;
     let response = client
         .with_rpc_timeout(async {
             local
                 .create_local_container(CreateLocalContainerRequest {
                     config: Some(config),
-                    runtime_handler: String::new(),
+                    runtime_handler,
                     cgroup_parent: String::new(),
                     sysctls: Vec::new(),
                     hostname: String::new(),
+                    container_id,
                 })
                 .await
                 .map_err(|status| {

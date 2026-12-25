@@ -116,6 +116,25 @@ struct ContainerCreateInput {
     config: crate::proto::runtime::v1::ContainerConfig,
     sandbox_config: Option<PodSandboxConfig>,
     owner: ContainerOwner,
+    requested_id: Option<String>,
+}
+
+fn validate_requested_container_id(id: &str) -> Result<(), Status> {
+    if id.is_empty() || id.len() > 63 {
+        return Err(Status::invalid_argument(
+            "container id must be 1-63 characters long",
+        ));
+    }
+    let mut chars = id.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(Status::invalid_argument(format!(
+            "invalid container id {id:?}: must start with alphanumeric and contain only alphanumeric, '-', '_' or '.'"
+        )));
+    }
+    Ok(())
 }
 
 impl RuntimeServiceImpl {
@@ -126,6 +145,7 @@ impl RuntimeServiceImpl {
         log::info!("CreateLocalContainer called");
         let req = request.into_inner();
         let requested_hostname = req.hostname.trim().to_string();
+        let requested_container_id = req.container_id.trim().to_string();
         let config = req
             .config
             .ok_or_else(|| Status::invalid_argument("Container config not specified"))?;
@@ -157,6 +177,8 @@ impl RuntimeServiceImpl {
                 config,
                 sandbox_config: Some(sandbox_config),
                 owner: ContainerOwner::Local { runtime_handler },
+                requested_id: (!requested_container_id.is_empty())
+                    .then_some(requested_container_id),
             })
             .await?;
         Ok(Response::new(
@@ -242,6 +264,7 @@ impl RuntimeServiceImpl {
             config,
             sandbox_config: req.sandbox_config,
             owner: ContainerOwner::Pod { pod_sandbox_id },
+            requested_id: None,
         })
         .await
     }
@@ -255,6 +278,7 @@ impl RuntimeServiceImpl {
             mut config,
             sandbox_config,
             owner,
+            requested_id,
         } = input;
         let pod_sandbox_id = owner.pod_sandbox_id().to_string();
         let mut container_metadata = config
@@ -286,8 +310,39 @@ impl RuntimeServiceImpl {
             }
         };
 
-        // 生成容器ID和日志路径
-        let container_id = uuid::Uuid::new_v4().to_simple().to_string();
+        // 生成/校验容器ID和日志路径
+        let container_id = match requested_id {
+            Some(raw_id) => {
+                let id = raw_id.trim().to_string();
+                validate_requested_container_id(&id)?;
+                {
+                    let containers = self.containers.lock().await;
+                    if containers.contains_key(&id)
+                        || containers.values().any(|container| {
+                            container.id == id
+                                || container
+                                    .metadata
+                                    .as_ref()
+                                    .is_some_and(|metadata| metadata.name == id)
+                        })
+                    {
+                        return Err(Status::already_exists(format!(
+                            "container id or name already exists: {id}"
+                        )));
+                    }
+                }
+                if let Some(existing_id) = self
+                    .resolve_persisted_container_id_if_exists(&id)
+                    .await?
+                {
+                    return Err(Status::already_exists(format!(
+                        "container id or name already exists: {existing_id}"
+                    )));
+                }
+                id
+            }
+            None => uuid::Uuid::new_v4().to_simple().to_string(),
+        };
         if config.log_path.trim().is_empty()
             && Self::should_assign_default_log_path(&owner, &config)
         {

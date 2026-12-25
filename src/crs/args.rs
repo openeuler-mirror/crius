@@ -506,6 +506,9 @@ pub struct ContainerSecurityArgs {
 pub struct RunArgs {
     #[arg(long)]
     pub name: Option<String>,
+    /// Caller-specified container instance ID
+    #[arg(long = "id", value_name = "ID")]
+    pub id: Option<String>,
     #[arg(long)]
     pub namespace: Option<String>,
     #[arg(short = 'd', long)]
@@ -539,6 +542,12 @@ pub struct ContainerCreateArgs {
     pub image: String,
     /// Container name or ID
     pub container: String,
+    /// Runtime handler for local container creation
+    #[arg(long = "runtime", alias = "runtime-handler")]
+    pub runtime_handler: Option<String>,
+    /// Caller-specified container instance ID
+    #[arg(long = "id", value_name = "ID")]
+    pub id: Option<String>,
     /// Command to execute inside the container
     #[arg(last = true)]
     pub command: Vec<String>,

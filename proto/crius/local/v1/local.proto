@@ -28,6 +28,7 @@ message CreateLocalContainerRequest {
   string cgroup_parent = 3;
   repeated string sysctls = 4;
   string hostname = 5;
+  string container_id = 6;
 }
 
 message CreateLocalContainerResponse {

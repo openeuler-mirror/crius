@@ -323,6 +323,14 @@ struct CloudHypervisorTaskState {
     mounts: Vec<CloudHypervisorMount>,
     #[serde(default)]
     network: Option<MicrovmNetworkConfig>,
+    #[serde(default)]
+    cpu_shares: Option<i64>,
+    #[serde(default)]
+    cpu_quota: Option<i64>,
+    #[serde(default)]
+    cpu_period: Option<i64>,
+    #[serde(default)]
+    cpu_cgroup_path: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,6 +529,69 @@ impl CloudHypervisorBackend {
     fn cleanup_state_network(&self, state: &CloudHypervisorTaskState) {
         if let Some(network) = state.network.as_ref() {
             self.network.cleanup(network);
+        }
+    }
+
+    fn apply_cpu_cgroup(
+        &self,
+        container_id: &str,
+        pid: u32,
+        state: &mut CloudHypervisorTaskState,
+    ) -> Result<()> {
+        if state.cpu_shares.is_none() && state.cpu_quota.is_none() && state.cpu_period.is_none() {
+            return Ok(());
+        }
+        let base = current_cpu_cgroup_dir()?;
+        let path = base.join(format!("crius-{container_id}"));
+        if path.exists() {
+            let _ = fs::remove_dir(&path);
+        }
+        fs::create_dir(&path).with_context(|| {
+            format!(
+                "failed to create container cpu cgroup {}",
+                path.display()
+            )
+        })?;
+        let result = (|| -> Result<()> {
+            if let Some(shares) = state.cpu_shares {
+                fs::write(path.join("cpu.shares"), format!("{shares}\n"))
+                    .with_context(|| "failed to write cpu.shares")?;
+            }
+            if let Some(period) = state.cpu_period {
+                fs::write(path.join("cpu.cfs_period_us"), format!("{period}\n"))
+                    .with_context(|| "failed to write cpu.cfs_period_us")?;
+            }
+            if let Some(quota) = state.cpu_quota {
+                fs::write(path.join("cpu.cfs_quota_us"), format!("{quota}\n"))
+                    .with_context(|| "failed to write cpu.cfs_quota_us")?;
+            }
+            fs::write(path.join("cgroup.procs"), format!("{pid}\n"))
+                .with_context(|| format!("failed to move clh pid {pid} into cpu cgroup"))?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                state.cpu_cgroup_path = Some(path);
+                Ok(())
+            }
+            Err(err) => {
+                let _ = fs::remove_dir(&path);
+                Err(err)
+            }
+        }
+    }
+
+    fn cleanup_cpu_cgroup(&self, state: &CloudHypervisorTaskState) {
+        if let Some(path) = state.cpu_cgroup_path.as_ref() {
+            if let Err(err) = fs::remove_dir(path) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    log::debug!(
+                        "failed to remove container cpu cgroup {}: {}",
+                        path.display(),
+                        err
+                    );
+                }
+            }
         }
     }
 
@@ -1125,6 +1196,7 @@ impl TaskController for CloudHypervisorBackend {
         self.network
             .write_guest_config(&config.rootfs, network.as_ref())?;
         write_mount_script(&config.rootfs, &prepared_mounts)?;
+        write_guest_power_commands(&config.rootfs)?;
         write_init_script(&config.rootfs, config)?;
 
         let has_run_rm = config.annotations.iter().any(|(key, value)| {
@@ -1200,6 +1272,10 @@ impl TaskController for CloudHypervisorBackend {
             working_dir: config.working_dir.clone(),
             mounts: prepared_mounts,
             network,
+            cpu_shares: resolved_vm_resources.cpu_shares,
+            cpu_quota: resolved_vm_resources.cpu_quota,
+            cpu_period: resolved_vm_resources.cpu_period,
+            cpu_cgroup_path: None,
         };
         self.write_state(&state)?;
         create_cleanup.armed = false;
@@ -1262,7 +1338,8 @@ impl TaskController for CloudHypervisorBackend {
         state.exit_code = None;
         state.started_at_unix_ms = Some(now_unix_ms());
         state.stopped_at_unix_ms = None;
-        if let Err(err) = self.write_state(&state) {
+        state.cpu_cgroup_path = None;
+        if let Err(err) = self.apply_cpu_cgroup(container_id, pid, &mut state) {
             if let Some(child) = tasks.get_mut(container_id) {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -1272,11 +1349,23 @@ impl TaskController for CloudHypervisorBackend {
             self.stop_virtiofsd(container_id);
             return Err(err);
         }
+        if let Err(err) = self.write_state(&state) {
+            if let Some(child) = tasks.get_mut(container_id) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            tasks.remove(container_id);
+            self.cleanup_cpu_cgroup(&state);
+            self.cleanup_state_network(&state);
+            self.stop_virtiofsd(container_id);
+            return Err(err);
+        }
         drop(tasks);
 
         std::thread::sleep(STARTUP_GRACE_PERIOD);
         let mut tasks = self.lock_tasks()?;
         let Some(child) = tasks.get_mut(container_id) else {
+            self.cleanup_cpu_cgroup(&state);
             self.cleanup_state_network(&state);
             self.stop_virtiofsd(container_id);
             return Ok(());
@@ -1288,6 +1377,7 @@ impl TaskController for CloudHypervisorBackend {
                     Some(Self::exit_status_code(status)),
                     &mut tasks,
                 )?;
+                self.cleanup_cpu_cgroup(&state);
                 self.cleanup_state_network(&state);
                 self.stop_virtiofsd(container_id);
                 bail!(
@@ -1297,6 +1387,7 @@ impl TaskController for CloudHypervisorBackend {
             Ok(None) => {}
             Err(err) => {
                 self.mark_stopped_locked(&mut state, None, &mut tasks)?;
+                self.cleanup_cpu_cgroup(&state);
                 self.cleanup_state_network(&state);
                 self.stop_virtiofsd(container_id);
                 return Err(err).with_context(|| {
@@ -1315,6 +1406,7 @@ impl TaskController for CloudHypervisorBackend {
         })?;
         let mut state = self.reconcile_running_state(state)?;
         if state.status == CloudHypervisorTaskStatus::Stopped {
+            self.cleanup_cpu_cgroup(&state);
             self.cleanup_state_network(&state);
             self.stop_virtiofsd(container_id);
             return Ok(());
@@ -1337,6 +1429,7 @@ impl TaskController for CloudHypervisorBackend {
             }
         }
         let result = self.mark_stopped(&mut state, exit_code);
+        self.cleanup_cpu_cgroup(&state);
         self.cleanup_state_network(&state);
         self.stop_virtiofsd(container_id);
         result
@@ -1358,6 +1451,7 @@ impl TaskController for CloudHypervisorBackend {
         }
         self.reap_task(container_id);
         if let Some(state) = state.as_ref() {
+            self.cleanup_cpu_cgroup(state);
             self.cleanup_state_network(state);
         }
         self.stop_virtiofsd(container_id);
@@ -2014,6 +2108,25 @@ fn write_mount_script(rootfs_dir: &Path, mounts: &[CloudHypervisorMount]) -> Res
     Ok(())
 }
 
+fn current_cpu_cgroup_dir() -> Result<PathBuf> {
+    let content = fs::read_to_string("/proc/self/cgroup")
+        .with_context(|| "failed to read /proc/self/cgroup")?;
+    for line in content.lines() {
+        let mut parts = line.splitn(3, ':');
+        let _hierarchy = parts.next();
+        let controllers = parts.next().unwrap_or_default();
+        let relative = parts.next().unwrap_or_default();
+        if controllers
+            .split(',')
+            .any(|controller| controller == "cpu" || controller == "cpuacct")
+        {
+            let relative = relative.trim().trim_start_matches('/');
+            return Ok(PathBuf::from("/sys/fs/cgroup/cpu,cpuacct").join(relative));
+        }
+    }
+    bail!("host CPU cgroup v1 controller not found in /proc/self/cgroup")
+}
+
 fn validate_microvm_device_requests(config: &ContainerConfig) -> Result<()> {
     if let Some(cdi_device) = config
         .cdi_devices
@@ -2158,6 +2271,53 @@ fn detect_physical_gpu_pci_devices() -> Vec<String> {
     }
     gpus.sort();
     gpus
+}
+
+const GUEST_POWER_COMMAND_SCRIPT: &str = r#"#!/bin/sh
+# Minimal power command helper for the crius microvm init environment.
+printf '<2>CRIUS_EXIT:0\n' > /dev/kmsg 2>/dev/null || true
+exit 0
+"#;
+
+fn write_guest_power_commands(rootfs_dir: &Path) -> Result<()> {
+    for (directory, required) in [
+        ("usr/local/sbin", true),
+        ("usr/sbin", false),
+        ("usr/bin", false),
+    ] {
+        let dir = rootfs_dir.join(directory);
+        if !dir.is_dir() {
+            if required {
+                fs::create_dir_all(&dir).with_context(|| {
+                    format!("failed to create guest power command directory {}", dir.display())
+                })?;
+            } else {
+                continue;
+            }
+        }
+        for name in ["poweroff", "shutdown", "reboot", "halt"] {
+            let path = dir.join(name);
+            if path.exists() {
+                continue;
+            }
+            let write_result = (|| -> Result<()> {
+                fs::write(&path, GUEST_POWER_COMMAND_SCRIPT).with_context(|| {
+                    format!("failed to write guest power command {}", path.display())
+                })?;
+                let mut permissions = fs::metadata(&path)?.permissions();
+                permissions.set_mode(0o755);
+                fs::set_permissions(&path, permissions)?;
+                Ok(())
+            })();
+            if let Err(err) = write_result {
+                if required {
+                    return Err(err);
+                }
+                log::debug!("skipping optional guest power command {}: {err}", path.display());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_guest_agent_script(rootfs_dir: &Path) -> Result<()> {
@@ -2619,6 +2779,9 @@ struct ResolvedVmResources {
     vcpus: u8,
     memory_mb: u64,
     cpuset_cpus: Option<String>,
+    cpu_shares: Option<i64>,
+    cpu_quota: Option<i64>,
+    cpu_period: Option<i64>,
 }
 
 fn resolve_vm_resources(
@@ -2629,6 +2792,9 @@ fn resolve_vm_resources(
         vcpus: options.default_vcpus,
         memory_mb: options.default_memory_mb,
         cpuset_cpus: None,
+        cpu_shares: None,
+        cpu_quota: None,
+        cpu_period: None,
     };
     let Some(resources) = resources else {
         return Ok(resolved);
@@ -2664,6 +2830,10 @@ fn resolve_vm_resources(
             );
         }
         resolved.vcpus = u8::try_from(vcpus.max(1)).context("invalid derived vCPU count")?;
+        resolved.cpu_quota = Some(resources.cpu_quota);
+        resolved.cpu_period = Some(period as i64);
+    } else if resources.cpu_period > 0 {
+        resolved.cpu_period = Some(resources.cpu_period);
     }
     let cpuset = resources.cpuset_cpus.trim();
     if !cpuset.is_empty() {
@@ -2671,10 +2841,7 @@ fn resolve_vm_resources(
         resolved.cpuset_cpus = Some(cpuset.to_string());
     }
     if resources.cpu_shares > 0 {
-        log::debug!(
-            "cloud-hypervisor microvm: cpu_shares={} has no direct --cpus mapping; ignored",
-            resources.cpu_shares
-        );
+        resolved.cpu_shares = Some(resources.cpu_shares.clamp(2, 262144));
     }
     Ok(resolved)
 }

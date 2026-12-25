@@ -57,6 +57,7 @@ use crate::defaults::{
 struct RunPlan {
     image: String,
     name: Option<String>,
+    id: Option<String>,
     command: Vec<String>,
     pull: PullPolicyArg,
     detach: bool,
@@ -214,10 +215,19 @@ impl RunPlan {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let requested_id = match args.id {
+            Some(id) if id.trim().is_empty() => {
+                return Err(CliError::invalid_input("container id must not be empty")
+                    .with_command("crs run"));
+            }
+            Some(id) => Some(id.trim().to_string()),
+            None => None,
+        };
 
         Ok(Self {
             image: args.image,
             name: args.name,
+            id: requested_id,
             command: args.command,
             pull: args.pull,
             detach: args.detach,
@@ -402,6 +412,8 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
     let args = ContainerCreateArgs {
         image: plan.image.clone(),
         container: plan.name.clone().unwrap_or_default(),
+        runtime_handler: None,
+        id: plan.id.clone(),
         command: plan.command.clone(),
         options: plan.container_options.clone(),
     };
@@ -457,6 +469,7 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
                     cgroup_parent: plan.cgroup_parent.clone().unwrap_or_default(),
                     sysctls,
                     hostname: plan.hostname.clone().unwrap_or_default(),
+                    container_id: plan.id.clone().unwrap_or_default(),
                 })
                 .await
                 .map_err(|status| {
@@ -480,6 +493,8 @@ async fn create_container(
     let args = ContainerCreateArgs {
         image: plan.image.clone(),
         container: plan.name.clone().unwrap_or_default(),
+        runtime_handler: None,
+        id: None,
         command: plan.command.clone(),
         options: plan.container_options.clone(),
     };
