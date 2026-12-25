@@ -43,6 +43,8 @@ use crate::proto::runtime::v1::{
 use crate::defaults::{
     CRS_RUN_ANNOTATION,
     CRS_RUN_ANNOTATION_VALUE,
+    CRS_RUN_RM_ANNOTATION,
+    CRS_RUN_RM_ANNOTATION_VALUE,
     STOPPED_STREAMING_STATUS_WAIT,
     STOPPED_STREAMING_STATUS_POLL,
 };
@@ -386,7 +388,13 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
         command: plan.command.clone(),
         options: plan.container_options.clone(),
     };
-    let config = build_container_config(&args).map_err(CliError::invalid_input)?;
+    let mut config = build_container_config(&args).map_err(CliError::invalid_input)?;
+    if plan.rm {
+        config.annotations.insert(
+            CRS_RUN_RM_ANNOTATION.to_string(),
+            CRS_RUN_RM_ANNOTATION_VALUE.to_string(),
+        );
+    }
     let sysctls = parse_local_sysctls(&plan.sysctls).map_err(CliError::invalid_input)?;
     let mut local = client.local()?;
     let response = client
@@ -429,6 +437,12 @@ async fn create_container(
         CRS_RUN_ANNOTATION.to_string(),
         CRS_RUN_ANNOTATION_VALUE.to_string(),
     );
+    if plan.rm {
+        config.annotations.insert(
+            CRS_RUN_RM_ANNOTATION.to_string(),
+            CRS_RUN_RM_ANNOTATION_VALUE.to_string(),
+        );
+    }
     let mut runtime = client.runtime()?;
     let response = client
         .with_rpc_timeout(async {

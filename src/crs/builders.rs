@@ -20,6 +20,7 @@ limitations under the License.
 use std::collections::{BTreeMap, HashMap};
 
 use crate::{
+    defaults::CRS_ROOTFS_SIZE_ANNOTATION,
     crs::{
         args::{
             ContainerCreateArgs, ContainerCreateOptions, ContainerResourceArgs,
@@ -210,7 +211,76 @@ fn build_container_annotations(
     if let Some(value) = &options.security.rdt_class {
         annotations.insert("crius.io/rdt-class".into(), value.clone());
     }
+    if let Some(size_bytes) = parse_storage_opts(&options.resources.storage_opts)? {
+        annotations.insert(
+            CRS_ROOTFS_SIZE_ANNOTATION.to_string(),
+            size_bytes.to_string(),
+        );
+    }
     Ok(annotations)
+}
+
+fn parse_storage_opts(values: &[String]) -> Result<Option<u64>, String> {
+    let mut size_bytes = None;
+    for value in values {
+        let Some((key, raw_value)) = value.split_once('=') else {
+            return Err(format!(
+                "invalid --storage-opt {:?}: expected key=value (supported: size=<size>)",
+                value
+            ));
+        };
+        match key.trim() {
+            "size" => {
+                let bytes = parse_storage_size(raw_value)?;
+                size_bytes = Some(bytes);
+            }
+            other => {
+                return Err(format!(
+                    "unsupported --storage-opt key {:?}: only size is supported",
+                    other
+                ));
+            }
+        }
+    }
+    Ok(size_bytes)
+}
+
+fn parse_storage_size(value: &str) -> Result<u64, String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err("--storage-opt size must not be empty".into());
+    }
+    if let Ok(bytes) = parse_byte_size(trimmed) {
+        if bytes == 0 {
+            return Err("--storage-opt size must be greater than 0".into());
+        }
+        return Ok(bytes);
+    }
+    let last = trimmed.chars().last().unwrap_or_default();
+    let multiplier = match last {
+        'K' | 'k' => 1024u64,
+        'M' | 'm' => 1024u64 * 1024,
+        'G' | 'g' => 1024u64 * 1024 * 1024,
+        'T' | 't' => 1024u64 * 1024 * 1024 * 1024,
+        _ => {
+            return parse_byte_size(trimmed)
+                .map_err(|err| format!("invalid --storage-opt size {:?}: {err}", trimmed))
+        }
+    };
+    let number = &trimmed[..trimmed.len() - last.len_utf8()];
+    let count = number.parse::<u64>().map_err(|_| {
+        format!(
+            "invalid --storage-opt size {:?}: expected a positive integer with optional K/M/G/T suffix",
+            trimmed
+        )
+    })?;
+    let bytes = count
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("invalid --storage-opt size {:?}: value is out of range", trimmed))?;
+    if bytes == 0 {
+        return Err("--storage-opt size must be greater than 0".into());
+    }
+    Ok(bytes)
 }
 
 const DEFAULT_CPU_PERIOD_US: i64 = 100_000;

@@ -44,9 +44,10 @@ const DEFAULT_CMDLINE: &str = "console=hvc0";
 const BASE_INITRAMFS_CMDLINE: &str =
     "console=ttyS0 rdinit=/crius-init panic=1 loglevel=3";
 const BASE_DISK_CMDLINE: &str =
-    "console=ttyS0 root=/dev/vda rw rootfstype=ext4 init=/crius-init panic=1 loglevel=3";
+    "console=ttyS0 root=/dev/vda rw rootfstype=ext4 rootflags=sync init=/crius-init panic=1 loglevel=3";
 const DEFAULT_VCPUS: u8 = 1;
 const DEFAULT_MEMORY_MB: u64 = 1024;
+const DEFAULT_DISK_MB: u64 = 1024;
 const DEFAULT_CPU_PERIOD_US: i64 = 100_000;
 const MIN_MEMORY_MB: u64 = 64;
 const MAX_VCPUS: u8 = 64;
@@ -68,6 +69,7 @@ pub struct CloudHypervisorBackendOptions {
     pub disk: Option<String>,
     pub default_vcpus: u8,
     pub default_memory_mb: u64,
+    pub default_disk_mb: u64,
     pub state_dir: Option<PathBuf>,
     pub log_file: Option<PathBuf>,
 }
@@ -81,6 +83,7 @@ impl Default for CloudHypervisorBackendOptions {
             disk: None,
             default_vcpus: DEFAULT_VCPUS,
             default_memory_mb: DEFAULT_MEMORY_MB,
+            default_disk_mb: DEFAULT_DISK_MB,
             state_dir: None,
             log_file: None,
         }
@@ -109,6 +112,9 @@ impl CloudHypervisorBackendOptions {
                 }
                 "default_memory_mb" => {
                     resolved.default_memory_mb = parse_positive_option("default_memory_mb", value)?;
+                }
+                "default_disk_mb" => {
+                    resolved.default_disk_mb = parse_positive_option("default_disk_mb", value)?;
                 }
                 "state_dir" => {
                     resolved.state_dir = Some(PathBuf::from(non_empty_option("state_dir", value)?));
@@ -381,9 +387,10 @@ impl CloudHypervisorBackend {
             .arg("--api-socket")
             .arg(format!("path={}", state.api_socket.display()))
             .arg("--kernel")
-            .arg(&state.kernel)
-            .arg("--initramfs")
-            .arg(&state.initramfs);
+            .arg(&state.kernel);
+        if !state.initramfs.as_os_str().is_empty() {
+            command.arg("--initramfs").arg(&state.initramfs);
+        }
         if let Some(rootfs_image) = state.rootfs_image.as_ref() {
             command.arg("--disk").arg(format!(
                 "path={},readonly=off,image_type=raw",
@@ -715,6 +722,7 @@ impl Drop for CreateCleanupGuard {
         }
         let _ = fs::remove_dir_all(&self.task_dir);
         let _ = fs::remove_dir_all(&self.rootfs_dir);
+        let _ = fs::remove_file(persistent_rootfs_disk_path(&self.rootfs_dir));
         if let Some(parent) = self.rootfs_dir.parent() {
             let _ = fs::remove_dir(parent);
         }
@@ -780,23 +788,38 @@ impl TaskController for CloudHypervisorBackend {
         )?;
         write_init_script(&config.rootfs, config)?;
 
-        let (rootfs_image, initramfs) = match self.options.initramfs.as_ref() {
-            Some(configured_initramfs) => {
-                if !configured_initramfs.is_file() {
-                    bail!(
-                        "configured cloud-hypervisor initramfs {} does not exist",
-                        configured_initramfs.display()
-                    );
+        let has_run_rm = config.annotations.iter().any(|(key, value)| {
+            key.as_str() == crate::defaults::CRS_RUN_RM_ANNOTATION
+                && value.trim().eq_ignore_ascii_case("true")
+        });
+        let disk_size_override = requested_rootfs_disk_size(config)?;
+        let use_fast_initramfs =
+            has_run_rm && disk_size_override.is_none() && self.options.initramfs.is_none();
+        let disk_size_bytes = disk_size_override.unwrap_or_else(|| {
+            self.options
+                .default_disk_mb
+                .saturating_mul(1024 * 1024)
+        });
+        let (rootfs_image, initramfs) = if use_fast_initramfs {
+            let initramfs = state_dir.join("rootfs.cpio");
+            build_initramfs_archive(&config.rootfs, &initramfs)?;
+            (None, initramfs)
+        } else {
+            let rootfs_image = persistent_rootfs_disk_path(&config.rootfs);
+            let initramfs = match self.options.initramfs.as_ref() {
+                Some(configured_initramfs) => {
+                    if !configured_initramfs.is_file() {
+                        bail!(
+                            "configured cloud-hypervisor initramfs {} does not exist",
+                            configured_initramfs.display()
+                        );
+                    }
+                    configured_initramfs.clone()
                 }
-                let rootfs_image = state_dir.join("rootfs.img");
-                build_ext4_image(&config.rootfs, &rootfs_image)?;
-                (Some(rootfs_image), configured_initramfs.clone())
-            }
-            None => {
-                let initramfs = state_dir.join("rootfs.cpio");
-                build_initramfs_archive(&config.rootfs, &initramfs)?;
-                (None, initramfs)
-            }
+                None => PathBuf::new(),
+            };
+            build_ext4_image(&config.rootfs, &rootfs_image, disk_size_bytes)?;
+            (Some(rootfs_image), initramfs)
         };
 
         if let Some(path) = &log_path {
@@ -950,6 +973,7 @@ impl TaskController for CloudHypervisorBackend {
     fn remove_container(&self, container_id: &str) -> Result<()> {
         let state = self.read_state(container_id)?;
         let rootfs_dir = state.as_ref().and_then(|state| state.rootfs_dir.clone());
+        let rootfs_image = state.as_ref().and_then(|state| state.rootfs_image.clone());
         let log_path = state.as_ref().and_then(|state| state.log_path.clone());
         if state.is_some() {
             self.stop_container(container_id, None)?;
@@ -991,13 +1015,21 @@ impl TaskController for CloudHypervisorBackend {
                 )
             })?;
         }
-        if let Some(rootfs_dir) = rootfs_dir {
+        let rootfs_parent = rootfs_dir
+            .as_ref()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
+        if let Some(rootfs_dir) = rootfs_dir.as_ref() {
             if rootfs_dir.exists() {
-                let _ = fs::remove_dir_all(&rootfs_dir);
+                let _ = fs::remove_dir_all(rootfs_dir);
             }
-            if let Some(parent) = rootfs_dir.parent() {
-                let _ = fs::remove_dir(parent);
+        }
+        if let Some(rootfs_image) = rootfs_image.as_ref() {
+            if rootfs_image.exists() {
+                let _ = fs::remove_file(rootfs_image);
             }
+        }
+        if let Some(parent) = rootfs_parent {
+            let _ = fs::remove_dir(parent);
         }
         if let Some(log_path) = log_path {
             if log_path.exists() {
@@ -1054,9 +1086,6 @@ impl TaskController for CloudHypervisorBackend {
         let state = self.read_state(container_id)?.ok_or_else(|| {
             anyhow::anyhow!("cloud-hypervisor task {container_id} does not exist")
         })?;
-        if state.rootfs_image.is_some() {
-            bail!("exec_sync is not supported for disk-backed cloud-hypervisor containers yet");
-        }
         let rootfs_dir = state.rootfs_dir.clone().ok_or_else(|| {
             anyhow::anyhow!("cloud-hypervisor task {container_id} has no rootfs directory")
         })?;
@@ -1753,21 +1782,51 @@ fn write_cpio_padding<W: Write>(writer: &mut W, length: usize) -> Result<()> {
     Ok(())
 }
 
-fn build_ext4_image(rootfs_dir: &Path, image_path: &Path) -> Result<()> {
+fn persistent_rootfs_disk_path(rootfs_dir: &Path) -> PathBuf {
+    rootfs_dir.with_file_name("rootfs.img")
+}
+
+fn requested_rootfs_disk_size(config: &ContainerConfig) -> Result<Option<u64>> {
+    let Some(raw) = config
+        .annotations
+        .iter()
+        .find(|(key, _)| key.as_str() == crate::defaults::CRS_ROOTFS_SIZE_ANNOTATION)
+        .map(|(_, value)| value)
+    else {
+        return Ok(None);
+    };
+    let bytes = raw.trim().parse::<u64>().map_err(|_| {
+        anyhow::anyhow!(
+            "invalid rootfs disk size annotation {:?}: expected bytes",
+            raw
+        )
+    })?;
+    if bytes == 0 {
+        bail!("rootfs disk size must be greater than zero");
+    }
+    Ok(Some(bytes))
+}
+
+fn build_ext4_image(rootfs_dir: &Path, image_path: &Path, requested_size: u64) -> Result<()> {
     let content_bytes = directory_size(rootfs_dir)?;
-    let minimum = 128u64 * 1024 * 1024;
-    let wanted = content_bytes
-        .saturating_add(content_bytes / 2)
-        .saturating_add(64 * 1024 * 1024)
-        .max(minimum);
-    let size = ((wanted / (1024 * 1024)) + 1) * 1024 * 1024;
+    let minimum_required = content_bytes
+        .saturating_add(32 * 1024 * 1024)
+        .max(64 * 1024 * 1024);
+    if requested_size < minimum_required {
+        bail!(
+            "requested rootfs disk size {} bytes is too small for rootfs content {} bytes (minimum {} bytes)",
+            requested_size,
+            content_bytes,
+            minimum_required
+        );
+    }
     let file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .open(image_path)
         .with_context(|| format!("failed to create microvm disk {}", image_path.display()))?;
-    file.set_len(size)
+    file.set_len(requested_size)
         .with_context(|| format!("failed to size microvm disk {}", image_path.display()))?;
     drop(file);
     let status = Command::new("mkfs.ext4")

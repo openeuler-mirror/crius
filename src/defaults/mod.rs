@@ -69,6 +69,9 @@ pub const INTERNAL_EVENT_SUBJECT_KINDS: &[&str] = &[
 
 pub(crate) const CRS_RUN_ANNOTATION: &str = "io.crius.internal/crs-run";
 pub(crate) const CRS_RUN_ANNOTATION_VALUE: &str = "true";
+pub(crate) const CRS_RUN_RM_ANNOTATION: &str = "io.crius.internal/crs-run-rm";
+pub(crate) const CRS_RUN_RM_ANNOTATION_VALUE: &str = "true";
+pub(crate) const CRS_ROOTFS_SIZE_ANNOTATION: &str = "io.crius.internal/rootfs-size-bytes";
 
 pub const RANDOM_NAME_LEFT: &[&str] = &[
     "admiring",

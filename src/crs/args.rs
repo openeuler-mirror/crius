@@ -434,6 +434,9 @@ pub struct RunContainerCreateOptions {
 pub struct ContainerResourceArgs {
     #[arg(long = "resource")]
     pub resources: Vec<String>,
+    /// Storage option (Docker-compatible, supported: size=<size>, e.g. --storage-opt size=2GiB)
+    #[arg(long = "storage-opt", value_name = "OPT")]
+    pub storage_opts: Vec<String>,
     /// Number of CPUs (Docker-compatible, e.g. --cpus 2; fractional values round up to vCPU count)
     #[arg(long = "cpus", value_name = "NUMBER", allow_hyphen_values = true)]
     pub cpus: Option<String>,
