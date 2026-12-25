@@ -268,6 +268,7 @@ struct SharedRuntimeState {
     tasks: Mutex<HashMap<String, Child>>,
     exit_codes: Mutex<HashMap<String, i32>>,
     attach_clients: Mutex<HashMap<String, Vec<UnixStream>>>,
+    virtiofs_children: Mutex<HashMap<String, Vec<Child>>>,
     exec_lock: Mutex<()>,
 }
 
@@ -316,6 +317,15 @@ struct CloudHypervisorTaskState {
     env: Vec<(String, String)>,
     #[serde(default)]
     working_dir: Option<PathBuf>,
+    #[serde(default)]
+    mounts: Vec<CloudHypervisorMount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloudHypervisorMount {
+    source: PathBuf,
+    destination: PathBuf,
+    read_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -492,6 +502,143 @@ impl CloudHypervisorBackend {
         Ok(())
     }
 
+    fn virtiofsd_binary(&self) -> PathBuf {
+        for candidate in [
+            PathBuf::from("/usr/libexec/virtiofsd"),
+            PathBuf::from("/usr/bin/virtiofsd"),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        PathBuf::from("virtiofsd")
+    }
+
+    fn start_virtiofsd(&self, state: &CloudHypervisorTaskState) -> Result<()> {
+        self.stop_virtiofsd(&state.id);
+        if state.mounts.is_empty() {
+            return Ok(());
+        }
+        let binary = self.virtiofsd_binary();
+        let mut children = Vec::new();
+        let result = (|| -> Result<()> {
+            for (index, mount) in state.mounts.iter().enumerate() {
+                let socket = state.state_dir.join(format!("virtiofs-{index}.sock"));
+                let _ = fs::remove_file(&socket);
+                let log_path = state.state_dir.join(format!("virtiofs-{index}.log"));
+                let log = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path)
+                    .with_context(|| {
+                        format!("failed to open virtiofsd log {}", log_path.display())
+                    })?;
+                let stdout = log.try_clone()?;
+                let stderr = log;
+                let mut child = Command::new(&binary)
+                    .arg("--socket-path")
+                    .arg(&socket)
+                    .arg("--shared-dir")
+                    .arg(&mount.source)
+                    .arg("--sandbox=none")
+                    .arg("--seccomp=none")
+                    .arg("--log-level=error")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::from(stdout))
+                    .stderr(Stdio::from(stderr))
+                    .spawn()
+                    .with_context(|| {
+                        format!(
+                            "failed to start virtiofsd for mount {} -> {}",
+                            mount.source.display(),
+                            mount.destination.display()
+                        )
+                    })?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                loop {
+                    if socket.exists() {
+                        break;
+                    }
+                    if let Ok(Some(status)) = child.try_wait() {
+                        let log_text = fs::read_to_string(&log_path).unwrap_or_default();
+                        let _ = fs::remove_file(&socket);
+                        bail!(
+                            "virtiofsd exited early for mount {} with status {}: {}",
+                            mount.source.display(),
+                            status,
+                            log_text.trim()
+                        );
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = fs::remove_file(&socket);
+                        bail!(
+                            "virtiofsd did not create socket {} within timeout",
+                            socket.display()
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                children.push(child);
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                if let Ok(mut map) = self.shared.virtiofs_children.lock() {
+                    map.insert(state.id.clone(), children);
+                    Ok(())
+                } else {
+                    for mut child in children {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    bail!("cloud-hypervisor virtiofs state lock poisoned")
+                }
+            }
+            Err(err) => {
+                for mut child in children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                self.stop_virtiofsd(&state.id);
+                Err(err)
+            }
+        }
+    }
+
+    fn stop_virtiofsd(&self, container_id: &str) {
+        let children = self
+            .shared
+            .virtiofs_children
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(container_id));
+        if let Some(children) = children {
+            for mut child in children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let state_dir = self.task_dir(container_id);
+        if let Ok(entries) = fs::read_dir(&state_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| {
+                        name.starts_with("virtiofs-") && name.ends_with(".sock")
+                    })
+                {
+                    let _ = fs::remove_file(path);
+                }
+            }
+        }
+    }
+
     fn kernel_cmdline(&self, disk_backed: bool) -> String {
         let mut cmdline = if disk_backed {
             BASE_DISK_CMDLINE.to_string()
@@ -534,13 +681,23 @@ impl CloudHypervisorBackend {
                 .arg("--vsock")
                 .arg(format!("cid=3,socket={}", vsock_socket.display()));
         }
+        for index in 0..state.mounts.len() {
+            let socket = state.state_dir.join(format!("virtiofs-{index}.sock"));
+            command
+                .arg("--fs")
+                .arg(format!("tag=criusfs{index},socket={}", socket.display()));
+        }
         command
             .arg("--cmdline")
             .arg(self.kernel_cmdline(disk_backed))
             .arg("--cpus")
             .arg(format!("boot={vcpus}"))
             .arg("--memory")
-            .arg(format!("size={memory_mb}M"))
+            .arg(if state.mounts.is_empty() {
+                format!("size={memory_mb}M")
+            } else {
+                format!("size={memory_mb}M,shared=on")
+            })
             .arg("--serial")
             .arg(format!("file={}", state.serial_file.display()))
             .arg("--console")
@@ -920,6 +1077,8 @@ impl TaskController for CloudHypervisorBackend {
             container_id,
             &self.rootfs_snapshotter,
         )?;
+        let prepared_mounts = prepare_microvm_mounts(&config.rootfs, &config.mounts)?;
+        write_mount_script(&config.rootfs, &prepared_mounts)?;
         write_init_script(&config.rootfs, config)?;
 
         let has_run_rm = config.annotations.iter().any(|(key, value)| {
@@ -993,6 +1152,7 @@ impl TaskController for CloudHypervisorBackend {
             hostname: normalized_host,
             env: config.env.clone(),
             working_dir: config.working_dir.clone(),
+            mounts: prepared_mounts,
         };
         self.write_state(&state)?;
         create_cleanup.armed = false;
@@ -1031,7 +1191,14 @@ impl TaskController for CloudHypervisorBackend {
         if state.rootfs_dir.is_some() {
             let _ = fs::remove_file(state.state_dir.join("vsock.sock"));
         }
-        let child = self.spawn_hypervisor(&state)?;
+        self.start_virtiofsd(&state)?;
+        let child = match self.spawn_hypervisor(&state) {
+            Ok(child) => child,
+            Err(err) => {
+                self.stop_virtiofsd(container_id);
+                return Err(err);
+            }
+        };
         let pid = child.id();
         tasks.insert(container_id.to_string(), child);
 
@@ -1046,6 +1213,7 @@ impl TaskController for CloudHypervisorBackend {
                 let _ = child.wait();
             }
             tasks.remove(container_id);
+            self.stop_virtiofsd(container_id);
             return Err(err);
         }
         drop(tasks);
@@ -1053,6 +1221,7 @@ impl TaskController for CloudHypervisorBackend {
         std::thread::sleep(STARTUP_GRACE_PERIOD);
         let mut tasks = self.lock_tasks()?;
         let Some(child) = tasks.get_mut(container_id) else {
+            self.stop_virtiofsd(container_id);
             return Ok(());
         };
         match child.try_wait() {
@@ -1062,6 +1231,7 @@ impl TaskController for CloudHypervisorBackend {
                     Some(Self::exit_status_code(status)),
                     &mut tasks,
                 )?;
+                self.stop_virtiofsd(container_id);
                 bail!(
                     "cloud-hypervisor process for task {container_id} exited during startup: {status}"
                 );
@@ -1069,6 +1239,7 @@ impl TaskController for CloudHypervisorBackend {
             Ok(None) => {}
             Err(err) => {
                 self.mark_stopped_locked(&mut state, None, &mut tasks)?;
+                self.stop_virtiofsd(container_id);
                 return Err(err).with_context(|| {
                     format!("failed to inspect cloud-hypervisor task {container_id} after start")
                 });
@@ -1085,6 +1256,7 @@ impl TaskController for CloudHypervisorBackend {
         })?;
         let mut state = self.reconcile_running_state(state)?;
         if state.status == CloudHypervisorTaskStatus::Stopped {
+            self.stop_virtiofsd(container_id);
             return Ok(());
         }
 
@@ -1104,7 +1276,9 @@ impl TaskController for CloudHypervisorBackend {
                 }
             }
         }
-        self.mark_stopped(&mut state, exit_code)
+        let result = self.mark_stopped(&mut state, exit_code);
+        self.stop_virtiofsd(container_id);
+        result
     }
 
     fn remove_container(&self, container_id: &str) -> Result<()> {
@@ -1122,6 +1296,7 @@ impl TaskController for CloudHypervisorBackend {
             }
         }
         self.reap_task(container_id);
+        self.stop_virtiofsd(container_id);
         self.clear_attach_clients(container_id);
         if let Ok(mut exits) = self.shared.exit_codes.lock() {
             exits.remove(container_id);
@@ -1604,6 +1779,176 @@ fn validate_hostname(hostname: &str) -> Result<()> {
     Ok(())
 }
 
+const GUEST_MOUNT_SCRIPT_HEADER: &str = r##"#!/usr/bin/env python3
+import ctypes
+import os
+import sys
+
+MOUNTS = [
+"##;
+const GUEST_MOUNT_SCRIPT_FOOTER: &str = r##"]
+
+def log(message):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write("<2>%s\n" % message)
+    except Exception:
+        pass
+
+def main():
+    libc = ctypes.CDLL(None, use_errno=True)
+    failed = False
+    for tag, destination, read_only in MOUNTS:
+        try:
+            os.makedirs(destination, exist_ok=True)
+        except Exception as exc:
+            log("CRIUS_MOUNT_FAIL:%s:%s:mkdir:%s" % (tag, destination, exc))
+            failed = True
+            continue
+        flags = 1 if read_only else 0
+        ret = libc.mount(tag.encode(), destination.encode(), b"virtiofs", flags, None)
+        if ret != 0:
+            errno = ctypes.get_errno()
+            log("CRIUS_MOUNT_FAIL:%s:%s:errno=%d" % (tag, destination, errno))
+            failed = True
+        else:
+            log("CRIUS_MOUNT_OK:%s:%s" % (tag, destination))
+    return 1 if failed else 0
+
+if __name__ == "__main__":
+    sys.exit(main())
+"##;
+
+fn python_string_literal(value: &str) -> String {
+    let mut out = String::from("\"");
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn prepare_microvm_mounts(
+    rootfs_dir: &Path,
+    mounts: &[crate::runtime::MountConfig],
+) -> Result<Vec<CloudHypervisorMount>> {
+    let mut prepared = Vec::new();
+    for mount in mounts {
+        if mount.requested_image.is_some() || mount.image_sub_path.is_some() {
+            bail!("cloud-hypervisor backend does not support image volume mounts yet");
+        }
+        if !mount.source.is_absolute() {
+            bail!(
+                "bind mount source must be an absolute path: {}",
+                mount.source.display()
+            );
+        }
+        if !mount.destination.is_absolute() {
+            bail!(
+                "bind mount destination must be an absolute path: {}",
+                mount.destination.display()
+            );
+        }
+        if mount.destination == Path::new("/") {
+            bail!("bind mount destination cannot be /");
+        }
+        let relative = mount.destination.strip_prefix("/").with_context(|| {
+            format!(
+                "invalid bind mount destination {}",
+                mount.destination.display()
+            )
+        })?;
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+                _ => bail!(
+                    "invalid bind mount destination {}",
+                    mount.destination.display()
+                ),
+            }
+        }
+        let destination_dir = rootfs_dir.join(relative);
+        if destination_dir.exists() && !destination_dir.is_dir() {
+            bail!(
+                "bind mount destination {} in rootfs is not a directory",
+                mount.destination.display()
+            );
+        }
+        fs::create_dir_all(&destination_dir).with_context(|| {
+            format!(
+                "failed to create mount destination {} in rootfs",
+                destination_dir.display()
+            )
+        })?;
+        if !mount.source.exists() {
+            match &mount.missing_source_policy {
+                crate::runtime::MissingMountSourcePolicy::CreateDirectory => {
+                    fs::create_dir_all(&mount.source).with_context(|| {
+                        format!(
+                            "failed to create bind mount source {}",
+                            mount.source.display()
+                        )
+                    })?;
+                }
+                _ => bail!(
+                    "bind mount source {} does not exist",
+                    mount.source.display()
+                ),
+            }
+        }
+        if !mount.source.is_dir() {
+            bail!(
+                "bind mount source must be a directory: {}",
+                mount.source.display()
+            );
+        }
+        prepared.push(CloudHypervisorMount {
+            source: mount.source.clone(),
+            destination: mount.destination.clone(),
+            read_only: mount.read_only,
+        });
+    }
+    Ok(prepared)
+}
+
+fn write_mount_script(rootfs_dir: &Path, mounts: &[CloudHypervisorMount]) -> Result<()> {
+    let script_path = rootfs_dir.join("crius-mounts.py");
+    if mounts.is_empty() {
+        let _ = fs::remove_file(&script_path);
+        return Ok(());
+    }
+    let mut script = String::from(GUEST_MOUNT_SCRIPT_HEADER);
+    for (index, mount) in mounts.iter().enumerate() {
+        let tag = format!("criusfs{index}");
+        let destination = mount.destination.to_string_lossy();
+        script.push_str(&format!(
+            "    ({}, {}, {}),\n",
+            python_string_literal(&tag),
+            python_string_literal(&destination),
+            if mount.read_only { "True" } else { "False" }
+        ));
+    }
+    script.push_str(GUEST_MOUNT_SCRIPT_FOOTER);
+    let _ = fs::remove_file(&script_path);
+    fs::write(&script_path, script).with_context(|| {
+        format!(
+            "failed to write microvm mount script {}",
+            script_path.display()
+        )
+    })?;
+    let mut permissions = fs::metadata(&script_path)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&script_path, permissions)?;
+    Ok(())
+}
+
 fn write_guest_agent_script(rootfs_dir: &Path) -> Result<()> {
     let agent_path = rootfs_dir.join(GUEST_AGENT_PATH);
     let _ = fs::remove_file(&agent_path);
@@ -1653,6 +1998,9 @@ fn render_init_script(
         }
         script.push_str(&format!("export {}={}\n", key, shell_quote(value)));
     }
+    script.push_str("if [ -f /crius-mounts.py ] && command -v python3 >/dev/null 2>&1; then\n");
+    script.push_str("  python3 /crius-mounts.py || true\n");
+    script.push_str("fi\n");
     match working_dir {
         Some(dir) if !dir.as_os_str().is_empty() => {
             script.push_str(&format!(
