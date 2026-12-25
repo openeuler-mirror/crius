@@ -60,6 +60,134 @@ const PROCESS_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const OUTPUT_MARKER: &str = "CRIUS_OUT:";
 const EXIT_MARKER: &str = "CRIUS_EXIT:";
+const GUEST_AGENT_PORT: u32 = 1024;
+const GUEST_AGENT_PATH: &str = "crius-agent.py";
+const MAX_EXEC_OUTPUT_BYTES: usize = 80 * 1024 * 1024;
+const GUEST_AGENT_SCRIPT: &str = r##"#!/usr/bin/env python3
+import os
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+PORT = 1024
+
+
+def recv_exact(conn, count):
+    chunks = []
+    remaining = count
+    while remaining > 0:
+        data = conn.recv(remaining)
+        if not data:
+            raise EOFError("unexpected EOF")
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+
+def recv_u32(conn):
+    return struct.unpack(">I", recv_exact(conn, 4))[0]
+
+
+def recv_bytes(conn):
+    length = recv_u32(conn)
+    return recv_exact(conn, length) if length else b""
+
+
+def send_response(conn, exit_code, stdout, stderr):
+    conn.sendall(struct.pack(">iII", int(exit_code), len(stdout), len(stderr)))
+    if stdout:
+        conn.sendall(stdout)
+    if stderr:
+        conn.sendall(stderr)
+
+
+def handle(conn):
+    argc = recv_u32(conn)
+    argv = [recv_bytes(conn).decode("utf-8", "surrogateescape") for _ in range(argc)]
+    envc = recv_u32(conn)
+    env = {}
+    for _ in range(envc):
+        key = recv_bytes(conn).decode("utf-8", "surrogateescape")
+        value = recv_bytes(conn).decode("utf-8", "surrogateescape")
+        env[key] = value
+    cwd = recv_bytes(conn).decode("utf-8", "surrogateescape")
+    timeout = recv_u32(conn)
+    if not argv:
+        send_response(conn, 127, b"", b"empty command\n")
+        return
+    proc_env = os.environ.copy()
+    proc_env.update(env)
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=(cwd or None),
+            env=proc_env,
+        )
+    except Exception as exc:
+        send_response(conn, 127, b"", ("exec failed: %s\n" % exc).encode())
+        return
+    try:
+        if timeout > 0:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        else:
+            stdout, stderr = proc.communicate()
+        exit_code = proc.returncode
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        stdout, stderr = proc.communicate()
+        stdout = stdout or b""
+        stderr = (stderr or b"") + b"exec command timed out\n"
+        exit_code = 124
+    send_response(conn, exit_code, stdout or b"", stderr or b"")
+
+
+def main():
+    sock = None
+    for _ in range(200):
+        candidate = None
+        try:
+            candidate = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            candidate.bind((socket.VMADDR_CID_ANY, PORT))
+            candidate.listen(8)
+            sock = candidate
+            break
+        except OSError:
+            if candidate is not None:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+            time.sleep(0.05)
+    if sock is None:
+        return 1
+    while True:
+        conn = None
+        try:
+            conn, _ = sock.accept()
+            handle(conn)
+        except Exception as exc:
+            if conn is not None:
+                try:
+                    send_response(conn, 127, b"", ("agent error: %s\n" % exc).encode())
+                except Exception:
+                    pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"##;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloudHypervisorBackendOptions {
@@ -399,6 +527,12 @@ impl CloudHypervisorBackend {
         }
         if let Some(disk) = self.options.disk.as_ref() {
             command.arg("--disk").arg(disk);
+        }
+        if state.rootfs_dir.is_some() {
+            let vsock_socket = state.state_dir.join("vsock.sock");
+            command
+                .arg("--vsock")
+                .arg(format!("cid=3,socket={}", vsock_socket.display()));
         }
         command
             .arg("--cmdline")
@@ -894,6 +1028,9 @@ impl TaskController for CloudHypervisorBackend {
             exits.remove(container_id);
         }
         let _ = fs::remove_file(&state.serial_file);
+        if state.rootfs_dir.is_some() {
+            let _ = fs::remove_file(state.state_dir.join("vsock.sock"));
+        }
         let child = self.spawn_hypervisor(&state)?;
         let pid = child.id();
         tasks.insert(container_id.to_string(), child);
@@ -1086,146 +1223,74 @@ impl TaskController for CloudHypervisorBackend {
         let state = self.read_state(container_id)?.ok_or_else(|| {
             anyhow::anyhow!("cloud-hypervisor task {container_id} does not exist")
         })?;
-        let rootfs_dir = state.rootfs_dir.clone().ok_or_else(|| {
-            anyhow::anyhow!("cloud-hypervisor task {container_id} has no rootfs directory")
-        })?;
-        if !rootfs_dir.join("bin/sh").exists() && !rootfs_dir.join("usr/bin/sh").exists() {
-            bail!("microvm container rootfs has no /bin/sh; exec_sync is unavailable");
+        let state = self.reconcile_running_state(state)?;
+        if state.status != CloudHypervisorTaskStatus::Running {
+            bail!(
+                "cloud-hypervisor task {container_id} is not running (state: {:?})",
+                state.status
+            );
         }
+        let vsock_socket = state.state_dir.join("vsock.sock");
+        let mut stream =
+            connect_guest_vsock(&vsock_socket, GUEST_AGENT_PORT, Duration::from_secs(5))?;
+        let write_timeout = timeout
+            .filter(|secs| *secs > 0)
+            .map(|secs| Duration::from_secs(secs as u64 + 5))
+            .unwrap_or_else(|| Duration::from_secs(30));
+        stream.set_write_timeout(Some(write_timeout))?;
 
-        let exec_hostname = normalized_hostname(state.hostname.as_deref());
-        write_hostname_file(&rootfs_dir, exec_hostname.as_deref())?;
-        let script = render_init_script(
-            command,
-            &state.env,
-            state.working_dir.as_deref(),
-            exec_hostname.as_deref(),
-        );
-        let init_path = rootfs_dir.join("crius-init");
-        let _ = fs::remove_file(&init_path);
-        fs::write(&init_path, script).with_context(|| {
-            format!("failed to write exec init script {}", init_path.display())
-        })?;
-        let mut permissions = fs::metadata(&init_path)?.permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(&init_path, permissions)?;
-
-        let exec_id = format!("exec-{}-{}", std::process::id(), now_unix_ms());
-        let exec_cpio = state.state_dir.join(format!("{exec_id}.cpio"));
-        let exec_serial = state.state_dir.join(format!("{exec_id}.serial.log"));
-        let exec_api_socket = state.state_dir.join(format!("{exec_id}.api.sock"));
-        let exec_log = state.state_dir.join(format!("{exec_id}.log"));
-        let exec_state_file = state.state_dir.join(format!("{exec_id}.state.json"));
-        let exec_state = CloudHypervisorTaskState {
-            id: exec_id.clone(),
-            kernel: state.kernel.clone(),
-            state_dir: state.state_dir.clone(),
-            state_file: exec_state_file.clone(),
-            rootfs_image: None,
-            initramfs: exec_cpio.clone(),
-            rootfs_dir: None,
-            serial_file: exec_serial.clone(),
-            log_path: None,
-            api_socket: exec_api_socket.clone(),
-            status: CloudHypervisorTaskStatus::Created,
-            pid: None,
-            exit_code: None,
-            created_at_unix_ms: now_unix_ms(),
-            started_at_unix_ms: Some(now_unix_ms()),
-            stopped_at_unix_ms: None,
-            vcpus: state.vcpus,
-            memory_mb: state.memory_mb,
-            cpuset_cpus: state.cpuset_cpus.clone(),
-            hostname: state.hostname.clone(),
-            env: state.env.clone(),
-            working_dir: state.working_dir.clone(),
-        };
-
-        let result = (|| -> Result<ExecCaptureResult> {
-            build_initramfs_archive(&rootfs_dir, &exec_cpio)?;
-            let mut command = self.hypervisor_command(&exec_state);
-            apply_state_cpuset(&mut command, &exec_state)?;
-            command.stdin(Stdio::null());
-            let log = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&exec_log)
-                .with_context(|| format!("failed to open exec log {}", exec_log.display()))?;
-            let stderr = log.try_clone()?;
-            command.stdout(Stdio::from(log)).stderr(Stdio::from(stderr));
-            let _ = fs::remove_file(&exec_serial);
-            let mut child = command.spawn().with_context(|| {
-                format!(
-                    "failed to start cloud-hypervisor exec VM for container {container_id}"
-                )
-            })?;
-            let deadline = timeout
+        write_u32_be(&mut stream, command.len() as u32)?;
+        for arg in command {
+            write_bytes_frame(&mut stream, arg.as_bytes())?;
+        }
+        write_u32_be(&mut stream, state.env.len() as u32)?;
+        for (key, value) in &state.env {
+            write_bytes_frame(&mut stream, key.as_bytes())?;
+            write_bytes_frame(&mut stream, value.as_bytes())?;
+        }
+        let cwd = state
+            .working_dir
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        write_bytes_frame(&mut stream, cwd.as_bytes())?;
+        write_u32_be(&mut stream, timeout.unwrap_or(0))?;
+        stream.flush()?;
+        stream.set_read_timeout(
+            timeout
                 .filter(|secs| *secs > 0)
-                .map(|secs| Instant::now() + Duration::from_secs(secs as u64));
-            let mut offset = 0u64;
-            let mut pending = String::new();
-            let mut stdout = Vec::new();
-            let mut exit_code = None;
-            loop {
-                if let Ok(mut file) = File::open(&exec_serial) {
-                    if file.seek(SeekFrom::Start(offset)).is_ok() {
-                        let mut buffer = Vec::new();
-                        if file.read_to_end(&mut buffer).is_ok() {
-                            offset += buffer.len() as u64;
-                            pending.push_str(&String::from_utf8_lossy(&buffer));
-                            while let Some(pos) = pending.find('\n') {
-                                let line = pending[..pos].trim_end_matches('\r').to_string();
-                                pending.drain(..=pos);
-                                if let Some(idx) = line.find(OUTPUT_MARKER) {
-                                    stdout.extend_from_slice(
-                                        line[idx + OUTPUT_MARKER.len()..].as_bytes(),
-                                    );
-                                    stdout.push(b'\n');
-                                } else if let Some(idx) = line.find(EXIT_MARKER) {
-                                    exit_code = Some(
-                                        line[idx + EXIT_MARKER.len()..]
-                                            .trim()
-                                            .parse::<i32>()
-                                            .unwrap_or(-1),
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(code) = exit_code {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(ExecCaptureResult {
-                        stdout,
-                        stderr: Vec::new(),
-                        exit_code: code,
-                    });
-                }
-                if let Ok(Some(status)) = child.try_wait() {
-                    bail!("cloud-hypervisor exec VM exited before completion: {status}");
-                }
-                if let Some(deadline) = deadline {
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        bail!("exec sync timed out after {}s", timeout.unwrap_or(0));
-                    }
-                }
-                std::thread::sleep(PROCESS_POLL_INTERVAL);
-            }
-        })();
+                .map(|secs| Duration::from_secs(secs as u64 + 5)),
+        )?;
 
-        for path in [
-            exec_cpio,
-            exec_serial,
-            exec_api_socket,
-            exec_log,
-            exec_state_file,
-        ] {
-            let _ = fs::remove_file(&path);
+        let mut exit_bytes = [0u8; 4];
+        stream
+            .read_exact(&mut exit_bytes)
+            .map_err(|err| map_exec_read_error(err, timeout))?;
+        let exit_code = i32::from_be_bytes(exit_bytes);
+        let stdout_len = read_u32_be(&mut stream)
+            .map_err(|err| map_exec_read_error(err, timeout))? as usize;
+        let stderr_len = read_u32_be(&mut stream)
+            .map_err(|err| map_exec_read_error(err, timeout))? as usize;
+        if stdout_len > MAX_EXEC_OUTPUT_BYTES || stderr_len > MAX_EXEC_OUTPUT_BYTES {
+            bail!("cloud-hypervisor exec output exceeds maximum supported size");
         }
-        result
+        let mut stdout = vec![0u8; stdout_len];
+        if stdout_len > 0 {
+            stream
+                .read_exact(&mut stdout)
+                .map_err(|err| map_exec_read_error(err, timeout))?;
+        }
+        let mut stderr = vec![0u8; stderr_len];
+        if stderr_len > 0 {
+            stream
+                .read_exact(&mut stderr)
+                .map_err(|err| map_exec_read_error(err, timeout))?;
+        }
+        Ok(ExecCaptureResult {
+            stdout,
+            stderr,
+            exit_code,
+        })
     }
 
     fn update_container_resources(
@@ -1504,6 +1569,7 @@ fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> 
     }
     let hostname = normalized_hostname(config.hostname.as_deref());
     write_hostname_file(rootfs_dir, hostname.as_deref())?;
+    write_guest_agent_script(rootfs_dir)?;
     let script = render_init_script(
         &argv,
         &config.env,
@@ -1535,6 +1601,18 @@ fn validate_hostname(hostname: &str) -> Result<()> {
             hostname
         );
     }
+    Ok(())
+}
+
+fn write_guest_agent_script(rootfs_dir: &Path) -> Result<()> {
+    let agent_path = rootfs_dir.join(GUEST_AGENT_PATH);
+    let _ = fs::remove_file(&agent_path);
+    fs::write(&agent_path, GUEST_AGENT_SCRIPT).with_context(|| {
+        format!("failed to write microvm exec agent {}", agent_path.display())
+    })?;
+    let mut permissions = fs::metadata(&agent_path)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&agent_path, permissions)?;
     Ok(())
 }
 
@@ -1594,6 +1672,9 @@ fn render_init_script(
         script.push_str("  busybox hostname \"$__crius_hostname\" 2>/dev/null || true\n");
         script.push_str("fi\n");
     }
+    script.push_str("if [ -f /crius-agent.py ] && command -v python3 >/dev/null 2>&1; then\n");
+    script.push_str("  python3 /crius-agent.py </dev/null >/dev/null 2>&1 &\n");
+    script.push_str("fi\n");
     let command_line = argv
         .iter()
         .map(|arg| shell_quote(arg))
@@ -1613,6 +1694,86 @@ fn render_init_script(
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn connect_guest_vsock(socket_path: &Path, port: u32, wait: Duration) -> Result<UnixStream> {
+    let deadline = Instant::now() + wait;
+    let mut last_error = String::from("not attempted");
+    loop {
+        match UnixStream::connect(socket_path) {
+            Ok(mut stream) => {
+                stream.set_read_timeout(Some(Duration::from_millis(500)))?;
+                stream.set_write_timeout(Some(Duration::from_millis(500)))?;
+                let handshake = (|| -> Result<()> {
+                    stream.write_all(format!("CONNECT {port}\n").as_bytes())?;
+                    stream.flush()?;
+                    let mut response = Vec::new();
+                    let mut byte = [0u8; 1];
+                    loop {
+                        let read = stream.read(&mut byte)?;
+                        if read == 0 {
+                            bail!("cloud-hypervisor vsock closed during handshake");
+                        }
+                        response.push(byte[0]);
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        if response.len() > 128 {
+                            bail!("cloud-hypervisor vsock handshake response too long");
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&response);
+                    if !text.trim_start().starts_with("OK") {
+                        bail!("cloud-hypervisor vsock handshake failed: {}", text.trim());
+                    }
+                    Ok(())
+                })();
+                match handshake {
+                    Ok(()) => {
+                        stream.set_read_timeout(None)?;
+                        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                        return Ok(stream);
+                    }
+                    Err(err) => last_error = err.to_string(),
+                }
+            }
+            Err(err) => last_error = err.to_string(),
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "cloud-hypervisor exec agent at {} is unavailable: {}",
+                socket_path.display(),
+                last_error
+            );
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn map_exec_read_error(err: io::Error, timeout: Option<u32>) -> anyhow::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        anyhow::anyhow!("exec sync timed out after {}s", timeout.unwrap_or(0))
+    } else {
+        anyhow::Error::new(err).context("failed to read cloud-hypervisor exec response")
+    }
+}
+
+fn write_u32_be(stream: &mut UnixStream, value: u32) -> io::Result<()> {
+    stream.write_all(&value.to_be_bytes())
+}
+
+fn write_bytes_frame(stream: &mut UnixStream, bytes: &[u8]) -> io::Result<()> {
+    write_u32_be(stream, bytes.len() as u32)?;
+    stream.write_all(bytes)
+}
+
+fn read_u32_be(stream: &mut UnixStream) -> io::Result<u32> {
+    let mut bytes = [0u8; 4];
+    stream.read_exact(&mut bytes)?;
+    Ok(u32::from_be_bytes(bytes))
 }
 
 fn build_initramfs_archive(rootfs_dir: &Path, archive_path: &Path) -> Result<()> {
