@@ -434,6 +434,9 @@ pub struct RunContainerCreateOptions {
 pub struct ContainerResourceArgs {
     #[arg(long = "resource")]
     pub resources: Vec<String>,
+    /// Number of CPUs (Docker-compatible, e.g. --cpus 2; fractional values round up to vCPU count)
+    #[arg(long = "cpus", value_name = "NUMBER", allow_hyphen_values = true)]
+    pub cpus: Option<String>,
     #[arg(long)]
     pub cpu_period: Option<i64>,
     #[arg(long)]

@@ -213,12 +213,47 @@ fn build_container_annotations(
     Ok(annotations)
 }
 
+const DEFAULT_CPU_PERIOD_US: i64 = 100_000;
+
+fn parse_cpus_to_quota(value: &str) -> Result<(i64, i64), String> {
+    let trimmed = value.trim();
+    let cpus = trimmed.parse::<f64>().map_err(|_| {
+        format!(
+            "invalid --cpus value {:?}: expected a positive number",
+            trimmed
+        )
+    })?;
+    if !cpus.is_finite() || cpus <= 0.0 {
+        return Err(format!(
+            "invalid --cpus value {:?}: must be a positive number",
+            trimmed
+        ));
+    }
+    let quota = (cpus * DEFAULT_CPU_PERIOD_US as f64).ceil();
+    if !quota.is_finite() || quota < 1.0 || quota > i64::MAX as f64 {
+        return Err(format!(
+            "invalid --cpus value {:?}: value is out of range",
+            trimmed
+        ));
+    }
+    Ok((DEFAULT_CPU_PERIOD_US, quota as i64))
+}
+
 fn build_container_resources(
     args: &ContainerResourceArgs,
 ) -> Result<Option<LinuxContainerResources>, String> {
+    let (cpu_period, cpu_quota) = if let Some(cpus) = args.cpus.as_deref() {
+        if args.cpu_period.is_some() || args.cpu_quota.is_some() {
+            return Err("--cpus cannot be combined with --cpu-period or --cpu-quota".into());
+        }
+        let (period, quota) = parse_cpus_to_quota(cpus)?;
+        (Some(period), Some(quota))
+    } else {
+        (args.cpu_period, args.cpu_quota)
+    };
     let mut fragment = ResourceFragment {
-        cpu_period: args.cpu_period,
-        cpu_quota: args.cpu_quota,
+        cpu_period,
+        cpu_quota,
         cpu_shares: args.cpu_shares,
         memory_limit_in_bytes: args
             .memory
