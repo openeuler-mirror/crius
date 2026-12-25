@@ -189,6 +189,7 @@ struct CloudHypervisorTaskState {
 enum CloudHypervisorTaskStatus {
     Created,
     Running,
+    Paused,
     Stopped,
 }
 
@@ -319,6 +320,41 @@ impl CloudHypervisorBackend {
                 state.state_file.display()
             )
         })?;
+        Ok(())
+    }
+
+    fn ch_remote_binary(&self) -> PathBuf {
+        if let Some(parent) = self.runtime_path.parent() {
+            let candidate = parent.join("ch-remote");
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        PathBuf::from("ch-remote")
+    }
+
+    fn run_ch_remote(&self, state: &CloudHypervisorTaskState, action: &str) -> Result<()> {
+        let output = Command::new(self.ch_remote_binary())
+            .arg("--api-socket")
+            .arg(&state.api_socket)
+            .arg(action)
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to execute ch-remote {action} for task {}",
+                    state.id
+                )
+            })?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!(
+                "ch-remote {action} failed for task {}: {}{}",
+                state.id,
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
         Ok(())
     }
 
@@ -533,7 +569,10 @@ impl CloudHypervisorBackend {
         &self,
         mut state: CloudHypervisorTaskState,
     ) -> Result<CloudHypervisorTaskState> {
-        if state.status != CloudHypervisorTaskStatus::Running {
+        if !matches!(
+            state.status,
+            CloudHypervisorTaskStatus::Running | CloudHypervisorTaskStatus::Paused
+        ) {
             return Ok(state);
         }
         if let Some(exit_code) = self.recorded_exit_code(&state.id) {
@@ -809,7 +848,9 @@ impl TaskController for CloudHypervisorBackend {
         })?;
         let state = self.reconcile_running_state(state)?;
         match state.status {
-            CloudHypervisorTaskStatus::Running => return Ok(()),
+            CloudHypervisorTaskStatus::Running | CloudHypervisorTaskStatus::Paused => {
+                return Ok(())
+            }
             CloudHypervisorTaskStatus::Created | CloudHypervisorTaskStatus::Stopped => {}
         }
 
@@ -818,7 +859,9 @@ impl TaskController for CloudHypervisorBackend {
             anyhow::anyhow!("cloud-hypervisor task {container_id} does not exist")
         })?;
         match state.status {
-            CloudHypervisorTaskStatus::Running => return Ok(()),
+            CloudHypervisorTaskStatus::Running | CloudHypervisorTaskStatus::Paused => {
+                return Ok(())
+            }
             CloudHypervisorTaskStatus::Created | CloudHypervisorTaskStatus::Stopped => {}
         }
         if tasks.contains_key(container_id) {
@@ -972,6 +1015,7 @@ impl TaskController for CloudHypervisorBackend {
         Ok(match state.status {
             CloudHypervisorTaskStatus::Created => ContainerStatus::Created,
             CloudHypervisorTaskStatus::Running => ContainerStatus::Running,
+            CloudHypervisorTaskStatus::Paused => ContainerStatus::Paused,
             CloudHypervisorTaskStatus::Stopped => {
                 ContainerStatus::Stopped(state.exit_code.unwrap_or(-1))
             }
@@ -1163,8 +1207,12 @@ impl TaskController for CloudHypervisorBackend {
         bail!("cloud-hypervisor backend does not support update_container_resources")
     }
 
-    fn is_container_paused(&self, _container_id: &str) -> Result<bool> {
-        Ok(false)
+    fn is_container_paused(&self, container_id: &str) -> Result<bool> {
+        let Some(state) = self.read_state(container_id)? else {
+            return Ok(false);
+        };
+        let state = self.reconcile_running_state(state)?;
+        Ok(state.status == CloudHypervisorTaskStatus::Paused)
     }
 
     fn restore_attach_shim(&self, _container_id: &str) -> Result<()> {
@@ -1240,8 +1288,25 @@ impl TaskController for CloudHypervisorBackend {
         bail!("cloud-hypervisor backend does not support checkpoint restore")
     }
 
-    fn pause_container(&self, _container_id: &str) -> Result<()> {
-        bail!("cloud-hypervisor backend does not support pause_container")
+    fn pause_container(&self, container_id: &str) -> Result<()> {
+        let state = self.read_state(container_id)?.ok_or_else(|| {
+            anyhow::anyhow!("cloud-hypervisor task {container_id} does not exist")
+        })?;
+        let mut state = self.reconcile_running_state(state)?;
+        match state.status {
+            CloudHypervisorTaskStatus::Paused => return Ok(()),
+            CloudHypervisorTaskStatus::Running => {}
+            CloudHypervisorTaskStatus::Created => {
+                bail!("cloud-hypervisor task {container_id} is not running and cannot be paused")
+            }
+            CloudHypervisorTaskStatus::Stopped => {
+                bail!("cloud-hypervisor task {container_id} is stopped and cannot be paused")
+            }
+        }
+        self.run_ch_remote(&state, "pause")?;
+        state.status = CloudHypervisorTaskStatus::Paused;
+        self.write_state(&state)?;
+        Ok(())
     }
 
     fn checkpoint_container(
@@ -1253,8 +1318,25 @@ impl TaskController for CloudHypervisorBackend {
         bail!("cloud-hypervisor backend does not support checkpoint_container")
     }
 
-    fn resume_container(&self, _container_id: &str) -> Result<()> {
-        bail!("cloud-hypervisor backend does not support resume_container")
+    fn resume_container(&self, container_id: &str) -> Result<()> {
+        let state = self.read_state(container_id)?.ok_or_else(|| {
+            anyhow::anyhow!("cloud-hypervisor task {container_id} does not exist")
+        })?;
+        let mut state = self.reconcile_running_state(state)?;
+        match state.status {
+            CloudHypervisorTaskStatus::Running => return Ok(()),
+            CloudHypervisorTaskStatus::Paused => {}
+            CloudHypervisorTaskStatus::Created => {
+                bail!("cloud-hypervisor task {container_id} is not running and cannot be resumed")
+            }
+            CloudHypervisorTaskStatus::Stopped => {
+                bail!("cloud-hypervisor task {container_id} is stopped and cannot be resumed")
+            }
+        }
+        self.run_ch_remote(&state, "resume")?;
+        state.status = CloudHypervisorTaskStatus::Running;
+        self.write_state(&state)?;
+        Ok(())
     }
 
     fn container_pid(&self, container_id: &str) -> Result<Option<i32>> {
@@ -1264,7 +1346,12 @@ impl TaskController for CloudHypervisorBackend {
         let state = self.reconcile_running_state(state)?;
         Ok(state
             .pid
-            .filter(|_| state.status == CloudHypervisorTaskStatus::Running)
+            .filter(|_| {
+                matches!(
+                    state.status,
+                    CloudHypervisorTaskStatus::Running | CloudHypervisorTaskStatus::Paused
+                )
+            })
             .map(|pid| pid as i32))
     }
 }

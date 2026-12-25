@@ -3910,6 +3910,7 @@ pub struct NamespacePaths {
 pub enum ContainerStatus {
     Created,
     Running,
+    Paused,
     Stopped(i32), // 退出码
     Unknown,
 }

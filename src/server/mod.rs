@@ -609,6 +609,10 @@ impl RuntimeServiceImpl {
             x if x == ContainerState::ContainerRunning as i32 => {
                 ("Running".to_string(), "container is running".to_string())
             }
+            x if x == ContainerState::ContainerPaused as i32 => (
+                "Paused".to_string(),
+                "container is paused".to_string(),
+            ),
             x if x == ContainerState::ContainerExited as i32 => {
                 let reason = if exit_code == 0 {
                     "Completed"
@@ -780,6 +784,7 @@ impl RuntimeServiceImpl {
         match status {
             ContainerStatus::Created => ContainerState::ContainerCreated as i32,
             ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+            ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
             ContainerStatus::Stopped(_) => ContainerState::ContainerExited as i32,
             ContainerStatus::Unknown => ContainerState::ContainerUnknown as i32,
         }
@@ -789,6 +794,7 @@ impl RuntimeServiceImpl {
         match status {
             ContainerStatus::Created => "created",
             ContainerStatus::Running => "running",
+            ContainerStatus::Paused => "paused",
             ContainerStatus::Stopped(_) => "stopped",
             ContainerStatus::Unknown => "unknown",
         }
@@ -868,6 +874,7 @@ impl RuntimeServiceImpl {
             state: match crate::storage::persistence::record_to_container_status(record) {
                 crate::runtime::ContainerStatus::Created => ContainerState::ContainerCreated as i32,
                 crate::runtime::ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+                crate::runtime::ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
                 crate::runtime::ContainerStatus::Stopped(_) => {
                     ContainerState::ContainerExited as i32
                 }

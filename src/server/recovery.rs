@@ -99,6 +99,7 @@ fn runtime_status_to_proto_state(status: &crate::runtime::ContainerStatus) -> i3
     match status {
         crate::runtime::ContainerStatus::Created => ContainerState::ContainerCreated as i32,
         crate::runtime::ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+        crate::runtime::ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
         crate::runtime::ContainerStatus::Stopped(_) => ContainerState::ContainerExited as i32,
         crate::runtime::ContainerStatus::Unknown => ContainerState::ContainerUnknown as i32,
     }

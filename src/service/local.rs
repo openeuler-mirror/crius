@@ -19,6 +19,8 @@ use tonic::{Request, Response, Status};
 
 use crate::proto::local::v1::{
     local_service_server::LocalService, CreateLocalContainerRequest, CreateLocalContainerResponse,
+    PauseLocalContainerRequest, PauseLocalContainerResponse, ResumeLocalContainerRequest,
+    ResumeLocalContainerResponse,
 };
 use crate::server::service::RuntimeServiceImpl;
 
@@ -39,5 +41,19 @@ impl LocalService for LocalServiceImpl {
         request: Request<CreateLocalContainerRequest>,
     ) -> Result<Response<CreateLocalContainerResponse>, Status> {
         self.runtime.create_local_container_impl(request).await
+    }
+
+    async fn pause_local_container(
+        &self,
+        request: Request<PauseLocalContainerRequest>,
+    ) -> Result<Response<PauseLocalContainerResponse>, Status> {
+        self.runtime.pause_local_container_impl(request).await
+    }
+
+    async fn resume_local_container(
+        &self,
+        request: Request<ResumeLocalContainerRequest>,
+    ) -> Result<Response<ResumeLocalContainerResponse>, Status> {
+        self.runtime.resume_local_container_impl(request).await
     }
 }

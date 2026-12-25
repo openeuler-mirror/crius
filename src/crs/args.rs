@@ -66,6 +66,12 @@ pub enum Command {
     Exec(ExecArgs),
     Stop(StopArgs),
     Rm(RemoveArgs),
+    Pause {
+        target: String,
+    },
+    Resume {
+        target: String,
+    },
     Logs(ContainerLogsArgs),
     Pull(ImagePullArgs),
     Rmi {
@@ -96,6 +102,12 @@ pub enum ContainerCommand {
         id: String,
         #[arg(short = 't', long = "time", alias = "timeout", value_name = "SECONDS")]
         timeout: Option<u32>,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
     },
     Remove {
         id: String,
@@ -166,6 +178,7 @@ pub struct ListArgs {
 pub enum ContainerStateArg {
     Created,
     Running,
+    Paused,
     Exited,
     Unknown,
 }

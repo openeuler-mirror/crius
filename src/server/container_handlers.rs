@@ -166,6 +166,68 @@ impl RuntimeServiceImpl {
         ))
     }
 
+    pub(crate) async fn pause_local_container_impl(
+        &self,
+        request: Request<crate::proto::local::v1::PauseLocalContainerRequest>,
+    ) -> Result<Response<crate::proto::local::v1::PauseLocalContainerResponse>, Status> {
+        self.set_local_container_paused(&request.into_inner().container_id, true)
+            .await?;
+        Ok(Response::new(
+            crate::proto::local::v1::PauseLocalContainerResponse {},
+        ))
+    }
+
+    pub(crate) async fn resume_local_container_impl(
+        &self,
+        request: Request<crate::proto::local::v1::ResumeLocalContainerRequest>,
+    ) -> Result<Response<crate::proto::local::v1::ResumeLocalContainerResponse>, Status> {
+        self.set_local_container_paused(&request.into_inner().container_id, false)
+            .await?;
+        Ok(Response::new(
+            crate::proto::local::v1::ResumeLocalContainerResponse {},
+        ))
+    }
+
+    async fn set_local_container_paused(
+        &self,
+        requested_id: &str,
+        paused: bool,
+    ) -> Result<(), Status> {
+        let Some(container_id) = self.resolve_container_id_if_exists(requested_id).await? else {
+            return Err(Status::not_found("Container not found"));
+        };
+        self.ensure_container_loaded(&container_id).await?;
+        {
+            let containers = self.containers.lock().await;
+            if !containers.contains_key(&container_id) {
+                return Err(Status::not_found("Container not found"));
+            }
+        }
+        let runtime = self.runtime_for_container_request(&container_id).await?;
+        let cid = container_id.clone();
+        let action = if paused { "pause" } else { "resume" };
+        tokio::task::spawn_blocking(move || {
+            if paused {
+                runtime.task_controller().pause_container(&cid)
+            } else {
+                runtime.task_controller().resume_container(&cid)
+            }
+        })
+        .await
+        .map_err(|err| Status::internal(format!("Failed to spawn blocking task: {err}")))?
+        .map_err(|err| Status::internal(format!("Failed to {action} container: {err}")))?;
+        let new_state = if paused {
+            ContainerState::ContainerPaused as i32
+        } else {
+            ContainerState::ContainerRunning as i32
+        };
+        let mut containers = self.containers.lock().await;
+        if let Some(container) = containers.get_mut(&container_id) {
+            container.state = new_state;
+        }
+        Ok(())
+    }
+
     pub(super) async fn create_container_impl(
         &self,
         request: Request<CreateContainerRequest>,
@@ -1991,6 +2053,7 @@ impl RuntimeServiceImpl {
             container.state = match &final_runtime_status {
                 ContainerStatus::Created => ContainerState::ContainerCreated as i32,
                 ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+                ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
                 ContainerStatus::Stopped(_) => ContainerState::ContainerExited as i32,
                 ContainerStatus::Unknown => ContainerState::ContainerUnknown as i32,
             };
@@ -2000,7 +2063,7 @@ impl RuntimeServiceImpl {
             ) {
                 match &final_runtime_status {
                     ContainerStatus::Created => {}
-                    ContainerStatus::Running => {
+                    ContainerStatus::Running | ContainerStatus::Paused => {
                         state.finished_at = None;
                         state.exit_code = None;
                     }
@@ -2038,6 +2101,7 @@ impl RuntimeServiceImpl {
         let persistence_status = match &final_runtime_status {
             ContainerStatus::Created => crate::runtime::ContainerStatus::Created,
             ContainerStatus::Running => crate::runtime::ContainerStatus::Running,
+            ContainerStatus::Paused => crate::runtime::ContainerStatus::Running,
             ContainerStatus::Stopped(_) => {
                 crate::runtime::ContainerStatus::Stopped(resolved_exit_code.unwrap_or(-1))
             }
