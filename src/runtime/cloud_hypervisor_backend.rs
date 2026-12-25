@@ -1240,7 +1240,8 @@ impl TaskController for CloudHypervisorBackend {
         }
         self.start_virtiofsd(&state)?;
         if let Some(network) = state.network.as_ref() {
-            if let Err(err) = self.network.setup(network) {
+            let multi_queue = state.vcpus.unwrap_or(1) > 1;
+            if let Err(err) = self.network.setup(network, multi_queue) {
                 self.stop_virtiofsd(container_id);
                 return Err(err);
             }

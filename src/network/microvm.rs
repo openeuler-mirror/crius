@@ -37,6 +37,7 @@ const TUNSETIFF: libc::c_ulong = 0x400454ca;
 const TUNSETPERSIST: libc::c_ulong = 0x400454cb;
 const IFF_TAP: libc::c_short = 0x0002;
 const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_MULTI_QUEUE: libc::c_short = 0x0100;
 
 #[repr(C)]
 struct IfReq {
@@ -164,16 +165,16 @@ impl MicrovmNetworkManager {
         Ok(())
     }
 
-    pub(crate) fn setup(&self, network: &MicrovmNetworkConfig) -> Result<()> {
+    pub(crate) fn setup(&self, network: &MicrovmNetworkConfig, multi_queue: bool) -> Result<()> {
         self.ensure_host_network()?;
         let bridge_index = self
             .host_network
             .lock()
             .map_err(|_| anyhow!("microvm host network lock poisoned"))?
             .bridge_index;
-        create_tap_device(&network.tap_name)?;
+        create_tap_device(&network.tap_name, multi_queue)?;
         if let Err(err) = configure_tap_link(&network.tap_name, bridge_index) {
-            let _ = delete_tap_device(&network.tap_name);
+            let _ = delete_tap_link(&network.tap_name);
             return Err(err);
         }
         for mapping in &network.port_mappings {
@@ -189,7 +190,7 @@ impl MicrovmNetworkManager {
         for mapping in &network.port_mappings {
             let _ = remove_dnat_rules(network, mapping);
         }
-        let _ = delete_tap_device(&network.tap_name);
+        let _ = delete_tap_link(&network.tap_name);
     }
 
     fn load_allocations(&self, state: &mut IpamState) -> Result<()> {
@@ -416,7 +417,7 @@ fn write_guest_resolv_conf(rootfs_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn set_tap_interface(name: &str) -> Result<std::fs::File> {
+fn create_tap_device(name: &str, multi_queue: bool) -> Result<()> {
     let bytes = name.as_bytes();
     if bytes.is_empty() || bytes.len() > 15 {
         bail!("invalid tap interface name {:?}", name);
@@ -426,9 +427,13 @@ fn set_tap_interface(name: &str) -> Result<std::fs::File> {
         .write(true)
         .open("/dev/net/tun")
         .context("failed to open /dev/net/tun")?;
+    let mut flags = IFF_TAP | IFF_NO_PI;
+    if multi_queue {
+        flags |= IFF_MULTI_QUEUE;
+    }
     let mut request = IfReq {
         name: [0u8; 16],
-        flags: IFF_TAP | IFF_NO_PI,
+        flags,
         _pad: [0u8; 22],
     };
     request.name[..bytes.len()].copy_from_slice(bytes);
@@ -441,34 +446,12 @@ fn set_tap_interface(name: &str) -> Result<std::fs::File> {
             io::Error::last_os_error()
         );
     }
-    Ok(file)
-}
-
-fn create_tap_device(name: &str) -> Result<()> {
-    let file = set_tap_interface(name)?;
-    let fd = file.as_raw_fd();
     let persist: libc::c_int = 1;
     let result = unsafe { libc::ioctl(fd, TUNSETPERSIST as _, persist) };
     if result < 0 {
         let err = io::Error::last_os_error();
         drop(file);
         bail!("TUNSETPERSIST(1) for {} failed: {}", name, err);
-    }
-    drop(file);
-    Ok(())
-}
-
-fn delete_tap_device(name: &str) -> Result<()> {
-    let file = set_tap_interface(name)?;
-    let fd = file.as_raw_fd();
-    let persist: libc::c_int = 0;
-    let result = unsafe { libc::ioctl(fd, TUNSETPERSIST as _, persist) };
-    if result < 0 {
-        bail!(
-            "TUNSETPERSIST(0) for {} failed: {}",
-            name,
-            io::Error::last_os_error()
-        );
     }
     drop(file);
     Ok(())
@@ -521,16 +504,20 @@ struct SockAddrNl {
     nl_groups: u32,
 }
 
-fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
+fn send_netlink_link_request(
+    msg_type: u16,
+    ifindex: u32,
+    bridge_index: Option<u32>,
+    flags: u32,
+    change: u32,
+    context: &str,
+) -> Result<()> {
     use std::os::unix::io::FromRawFd;
-    const RTM_NEWLINK: u16 = 16;
     const NLM_F_REQUEST: u16 = 1;
     const NLM_F_ACK: u16 = 4;
     const NLMSG_ERROR: u16 = 2;
     const IFLA_MASTER: u16 = 10;
-    const IFF_UP: u32 = 0x1;
 
-    let tap_index = interface_index(tap_name)?;
     let fd = unsafe {
         libc::socket(
             libc::AF_NETLINK,
@@ -559,17 +546,15 @@ fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
         bail!("failed to bind netlink socket: {}", io::Error::last_os_error());
     }
 
+    let attr_len = bridge_index
+        .map(|_| std::mem::size_of::<RtAttr>() + std::mem::size_of::<u32>())
+        .unwrap_or(0);
+    let total_len =
+        std::mem::size_of::<NlMsgHdr>() + std::mem::size_of::<IfInfoMsg>() + attr_len;
     let seq = 1u32;
-    let attr = RtAttr {
-        rta_len: (std::mem::size_of::<RtAttr>() + std::mem::size_of::<u32>()) as u16,
-        rta_type: IFLA_MASTER,
-    };
-    let total_len = std::mem::size_of::<NlMsgHdr>()
-        + std::mem::size_of::<IfInfoMsg>()
-        + attr.rta_len as usize;
     let header = NlMsgHdr {
         nlmsg_len: total_len as u32,
-        nlmsg_type: RTM_NEWLINK,
+        nlmsg_type: msg_type,
         nlmsg_flags: NLM_F_REQUEST | NLM_F_ACK,
         nlmsg_seq: seq,
         nlmsg_pid: 0,
@@ -578,9 +563,9 @@ fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
         ifi_family: libc::AF_UNSPEC as u8,
         __ifi_pad: 0,
         ifi_type: 0,
-        ifi_index: tap_index as i32,
-        ifi_flags: IFF_UP,
-        ifi_change: IFF_UP,
+        ifi_index: ifindex as i32,
+        ifi_flags: flags,
+        ifi_change: change,
     };
     let mut message = Vec::with_capacity(total_len);
     message.extend_from_slice(&header.nlmsg_len.to_ne_bytes());
@@ -594,9 +579,15 @@ fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
     message.extend_from_slice(&ifinfo.ifi_index.to_ne_bytes());
     message.extend_from_slice(&ifinfo.ifi_flags.to_ne_bytes());
     message.extend_from_slice(&ifinfo.ifi_change.to_ne_bytes());
-    message.extend_from_slice(&attr.rta_len.to_ne_bytes());
-    message.extend_from_slice(&attr.rta_type.to_ne_bytes());
-    message.extend_from_slice(&bridge_index.to_ne_bytes());
+    if let Some(bridge_index) = bridge_index {
+        let attr = RtAttr {
+            rta_len: attr_len as u16,
+            rta_type: IFLA_MASTER,
+        };
+        message.extend_from_slice(&attr.rta_len.to_ne_bytes());
+        message.extend_from_slice(&attr.rta_type.to_ne_bytes());
+        message.extend_from_slice(&bridge_index.to_ne_bytes());
+    }
 
     let kernel_addr = SockAddrNl {
         nl_family: libc::AF_NETLINK as u16,
@@ -615,7 +606,11 @@ fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
         )
     };
     if sent < 0 {
-        bail!("failed to send netlink link set: {}", io::Error::last_os_error());
+        bail!(
+            "failed to send netlink {} request: {}",
+            context,
+            io::Error::last_os_error()
+        );
     }
     let mut response = [0u8; 4096];
     let received = unsafe {
@@ -627,28 +622,59 @@ fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
         )
     };
     if received < 0 {
-        bail!("failed to receive netlink response: {}", io::Error::last_os_error());
+        bail!(
+            "failed to receive netlink {} response: {}",
+            context,
+            io::Error::last_os_error()
+        );
     }
     let received = received as usize;
     if received < std::mem::size_of::<NlMsgHdr>() {
-        bail!("short netlink response");
+        bail!("short netlink {} response", context);
     }
     let response_type = u16::from_ne_bytes([response[4], response[5]]);
     if response_type == NLMSG_ERROR {
         let payload = &response[std::mem::size_of::<NlMsgHdr>()..];
         if payload.len() < 4 {
-            bail!("short netlink error response");
+            bail!("short netlink {} error response", context);
         }
         let error_code = i32::from_ne_bytes([payload[0], payload[1], payload[2], payload[3]]);
         if error_code != 0 {
             bail!(
-                "failed to attach tap {} to bridge: {}",
-                tap_name,
+                "netlink {} failed: {}",
+                context,
                 io::Error::from_raw_os_error(-error_code)
             );
         }
     }
     Ok(())
+}
+
+fn configure_tap_link(tap_name: &str, bridge_index: u32) -> Result<()> {
+    const RTM_NEWLINK: u16 = 16;
+    const IFF_UP: u32 = 0x1;
+    let tap_index = interface_index(tap_name)?;
+    send_netlink_link_request(
+        RTM_NEWLINK,
+        tap_index,
+        Some(bridge_index),
+        IFF_UP,
+        IFF_UP,
+        &format!("attach {} to bridge", tap_name),
+    )
+}
+
+fn delete_tap_link(tap_name: &str) -> Result<()> {
+    const RTM_DELLINK: u16 = 17;
+    let tap_index = interface_index(tap_name)?;
+    send_netlink_link_request(
+        RTM_DELLINK,
+        tap_index,
+        None,
+        0,
+        0,
+        &format!("delete tap {}", tap_name),
+    )
 }
 
 fn add_dnat_rules(
