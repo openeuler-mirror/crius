@@ -1086,6 +1086,7 @@ impl TaskController for CloudHypervisorBackend {
         if let Some(hostname) = normalized_host.as_deref() {
             validate_hostname(hostname)?;
         }
+        validate_microvm_device_requests(config)?;
 
         let state_dir = self.task_dir(container_id);
         fs::create_dir_all(&state_dir).with_context(|| {
@@ -2010,6 +2011,152 @@ fn write_mount_script(rootfs_dir: &Path, mounts: &[CloudHypervisorMount]) -> Res
     permissions.set_mode(0o755);
     fs::set_permissions(&script_path, permissions)?;
     Ok(())
+}
+
+fn validate_microvm_device_requests(config: &ContainerConfig) -> Result<()> {
+    if let Some(cdi_device) = config
+        .cdi_devices
+        .iter()
+        .map(|device| device.trim())
+        .find(|device| !device.is_empty())
+    {
+        bail!(
+            "CDI device passthrough is not supported by cloud-hypervisor microvm backend yet (requested CDI device: {cdi_device})"
+        );
+    }
+    if config.devices.is_empty() {
+        return Ok(());
+    }
+
+    let mut summaries = Vec::new();
+    for device in &config.devices {
+        let source = &device.source;
+        if source.as_os_str().is_empty() || !source.is_absolute() {
+            bail!(
+                "invalid device mapping: host device path must be absolute (got {:?})",
+                source
+            );
+        }
+        if device.permissions.is_empty()
+            || !device
+                .permissions
+                .chars()
+                .all(|permission| matches!(permission, 'r' | 'w' | 'm'))
+        {
+            bail!(
+                "invalid device mapping {:?}: permissions must contain only r, w, and/or m (got {:?})",
+                source,
+                device.permissions
+            );
+        }
+        if !device.destination.as_os_str().is_empty() && !device.destination.is_absolute() {
+            bail!(
+                "invalid device mapping {:?}: container path must be absolute (got {})",
+                source,
+                device.destination.display()
+            );
+        }
+        let metadata = fs::symlink_metadata(source).with_context(|| {
+            format!(
+                "device path {} does not exist or cannot be inspected",
+                source.display()
+            )
+        })?;
+        let kind = if metadata.file_type().is_dir() {
+            let gpu_nodes = fs::read_dir(source)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter_map(|entry| {
+                            let name = entry.file_name();
+                            let name = name.to_string_lossy();
+                            (name == "card0"
+                                || name.starts_with("card")
+                                || name.starts_with("renderD"))
+                                .then(|| name.into_owned())
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if source == Path::new("/dev/dri") && gpu_nodes.is_empty() {
+                bail!("device path /dev/dri contains no GPU device nodes");
+            }
+            format!("directory[{}]", gpu_nodes.join(","))
+        } else if metadata.file_type().is_char_device() {
+            "char".to_string()
+        } else if metadata.file_type().is_block_device() {
+            "block".to_string()
+        } else {
+            bail!(
+                "device path {} is not a device node or GPU device directory",
+                source.display()
+            );
+        };
+        summaries.push(format!(
+            "{} -> {} ({}, perms={})",
+            source.display(),
+            device.destination.display(),
+            kind,
+            device.permissions
+        ));
+    }
+
+    let vfio_device = Path::new("/dev/vfio/vfio").is_file();
+    let iommu_groups = fs::read_dir("/sys/kernel/iommu_groups")
+        .map(|entries| entries.flatten().count())
+        .unwrap_or(0);
+    let physical_gpus = detect_physical_gpu_pci_devices();
+    if !vfio_device || iommu_groups == 0 || physical_gpus.is_empty() {
+        bail!(
+            "GPU/device passthrough is not supported by cloud-hypervisor microvm backend in this environment: validated {} device request(s) [{}]; host has vfio_device={}, iommu_groups={}, physical_gpus={}; requires a physical GPU with IOMMU/VFIO enabled",
+            config.devices.len(),
+            summaries.join("; "),
+            vfio_device,
+            iommu_groups,
+            if physical_gpus.is_empty() {
+                "none".to_string()
+            } else {
+                physical_gpus.join(",")
+            }
+        );
+    }
+    bail!(
+        "GPU/device passthrough is not implemented for cloud-hypervisor microvm backend yet: validated {} device request(s) [{}]; host VFIO/IOMMU/physical GPU detected ({}) but clh --device/vfio passthrough still requires hardware validation",
+        config.devices.len(),
+        summaries.join("; "),
+        physical_gpus.join(",")
+    );
+}
+
+fn detect_physical_gpu_pci_devices() -> Vec<String> {
+    let mut gpus = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/bus/pci/devices") else {
+        return gpus;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(class) = fs::read_to_string(path.join("class")) else {
+            continue;
+        };
+        let class = class.trim().to_ascii_lowercase();
+        if !class.starts_with("0x03") {
+            continue;
+        }
+        let vendor = fs::read_to_string(path.join("vendor"))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let device = fs::read_to_string(path.join("device"))
+            .map(|value| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        // 0x1af4 is virtio-pci and not a host physical GPU usable for VFIO passthrough.
+        if vendor == "0x1af4" {
+            continue;
+        }
+        let address = entry.file_name().to_string_lossy().into_owned();
+        gpus.push(format!("{address}({vendor}:{device})"));
+    }
+    gpus.sort();
+    gpus
 }
 
 fn write_guest_agent_script(rootfs_dir: &Path) -> Result<()> {
