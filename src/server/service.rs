@@ -567,6 +567,7 @@ impl RuntimeServiceImpl {
                                         config.attach_socket_dir.clone(),
                                     )
                                     .with_snapshotter(runtime_config.snapshotter.clone());
+                                backend.initialize_network_manager();
                                 Arc::new(backend)
                             }
                             "wasm-direct" => {

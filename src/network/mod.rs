@@ -18,6 +18,7 @@ limitations under the License.
 pub mod types;
 pub mod error;
 pub mod cni;
+pub mod microvm;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand};
