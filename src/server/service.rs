@@ -1540,6 +1540,17 @@ impl NameReservationGuard {
     }
 }
 
+impl Drop for NameReservationGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.release_by_id(&self.id);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RuntimeRegistry {
     default_handler: String,

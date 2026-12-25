@@ -133,12 +133,17 @@ pub(crate) async fn handle(
     ensure_image(client, &plan).await?;
     let (container_id, pod_id) = create_run_container(client, &plan).await?;
     let outcome = if plan.detach {
-        if let Err(error) = start_container(client, &container_id).await {
+    if let Err(error) = start_container(client, &container_id).await {
+        if plan.rm {
+            let warnings = cleanup_run_resources(client, &container_id).await;
+            emit_cleanup_warnings(ctx, &warnings);
+        } else {
             emit_leftover_warnings(&leftover_warnings(Some(&container_id)));
-            return Err(error);
         }
-        render_detached(ctx, client, &plan, pod_id.as_deref(), &container_id)
-    } else if plan.exec_mode == ExecModeArg::Attach {
+        return Err(error);
+    }
+    render_detached(ctx, client, &plan, pod_id.as_deref(), &container_id)
+} else if plan.exec_mode == ExecModeArg::Attach {
         match run_foreground_attach(ctx, client, &plan, &container_id).await {
             Ok(result) => Ok(result),
             Err(error) => {
@@ -147,7 +152,12 @@ pub(crate) async fn handle(
         }
     } else {
         if let Err(error) = start_container(client, &container_id).await {
-            emit_leftover_warnings(&leftover_warnings(Some(&container_id)));
+            if plan.rm {
+                let warnings = cleanup_run_resources(client, &container_id).await;
+                emit_cleanup_warnings(ctx, &warnings);
+            } else {
+                emit_leftover_warnings(&leftover_warnings(Some(&container_id)));
+            }
             return Err(error);
         }
         match run_exec_sync(ctx, client, &plan, &container_id).await {
@@ -175,12 +185,18 @@ impl RunPlan {
         let pod = match args.pod {
             Some(pod) if pod.trim().is_empty() => {
                 return Err(
-                    CliError::invalid_input("pod id must not be empty").with_command("crs run")
+                    CliError::invalid_input("pod id must not be empty").with_command("crs run"),
                 );
             }
             Some(pod) => Some(pod),
             None => None,
         };
+        if args.detach && args.rm {
+            return Err(CliError::invalid_input(
+                "`--rm` cannot be combined with `--detach` yet; run in foreground or remove the detached container manually",
+            )
+            .with_command("crs run"));
+        }
 
         Ok(Self {
             image: args.image,

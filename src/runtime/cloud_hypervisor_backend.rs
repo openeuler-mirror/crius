@@ -660,6 +660,39 @@ enum ProcessObservation {
     Exited(Option<i32>),
 }
 
+struct CreateCleanupGuard {
+    task_dir: PathBuf,
+    rootfs_dir: PathBuf,
+    attach_socket: PathBuf,
+    task_socket: PathBuf,
+    log_path: Option<PathBuf>,
+    armed: bool,
+}
+
+impl Drop for CreateCleanupGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let _ = fs::remove_dir_all(&self.task_dir);
+        let _ = fs::remove_dir_all(&self.rootfs_dir);
+        if let Some(parent) = self.rootfs_dir.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        let _ = fs::remove_file(&self.attach_socket);
+        if let Some(parent) = self.attach_socket.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        let _ = fs::remove_file(&self.task_socket);
+        if let Some(parent) = self.task_socket.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        if let Some(log_path) = &self.log_path {
+            let _ = fs::remove_file(log_path);
+        }
+    }
+}
+
 impl TaskController for CloudHypervisorBackend {
     fn create_container(&self, container_id: &str, config: &ContainerConfig) -> Result<String> {
         if self.options.kernel.as_os_str().is_empty() {
@@ -673,6 +706,10 @@ impl TaskController for CloudHypervisorBackend {
         }
         let resolved_vm_resources =
             resolve_vm_resources(config.linux_resources.as_ref(), &self.options)?;
+        let normalized_host = normalized_hostname(config.hostname.as_deref());
+        if let Some(hostname) = normalized_host.as_deref() {
+            validate_hostname(hostname)?;
+        }
 
         let state_dir = self.task_dir(container_id);
         fs::create_dir_all(&state_dir).with_context(|| {
@@ -681,6 +718,18 @@ impl TaskController for CloudHypervisorBackend {
                 state_dir.display()
             )
         })?;
+        let log_path = config
+            .log_path
+            .clone()
+            .or_else(|| Some(state_dir.join("container.log")));
+        let mut create_cleanup = CreateCleanupGuard {
+            task_dir: state_dir.clone(),
+            rootfs_dir: config.rootfs.clone(),
+            attach_socket: self.attach_socket_path(container_id),
+            task_socket: self.task_socket_path(container_id),
+            log_path: log_path.clone(),
+            armed: true,
+        };
 
         super::prepare_microvm_rootfs(
             &self.image_storage_root,
@@ -711,10 +760,6 @@ impl TaskController for CloudHypervisorBackend {
             }
         };
 
-        let log_path = config
-            .log_path
-            .clone()
-            .or_else(|| Some(state_dir.join("container.log")));
         if let Some(path) = &log_path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 fs::create_dir_all(parent).with_context(|| {
@@ -749,11 +794,12 @@ impl TaskController for CloudHypervisorBackend {
             vcpus: Some(resolved_vm_resources.vcpus),
             memory_mb: Some(resolved_vm_resources.memory_mb),
             cpuset_cpus: resolved_vm_resources.cpuset_cpus,
-            hostname: normalized_hostname(config.hostname.as_deref()),
+            hostname: normalized_host,
             env: config.env.clone(),
             working_dir: config.working_dir.clone(),
         };
         self.write_state(&state)?;
+        create_cleanup.armed = false;
         Ok(state.state_dir.to_string_lossy().into_owned())
     }
 
@@ -859,10 +905,10 @@ impl TaskController for CloudHypervisorBackend {
     }
 
     fn remove_container(&self, container_id: &str) -> Result<()> {
-        let rootfs_dir = self
-            .read_state(container_id)?
-            .and_then(|state| state.rootfs_dir);
-        if self.read_state(container_id)?.is_some() {
+        let state = self.read_state(container_id)?;
+        let rootfs_dir = state.as_ref().and_then(|state| state.rootfs_dir.clone());
+        let log_path = state.as_ref().and_then(|state| state.log_path.clone());
+        if state.is_some() {
             self.stop_container(container_id, None)?;
             if matches!(
                 self.container_status(container_id)?,
@@ -876,14 +922,22 @@ impl TaskController for CloudHypervisorBackend {
         if let Ok(mut exits) = self.shared.exit_codes.lock() {
             exits.remove(container_id);
         }
+        let attach_socket = self.attach_socket_path(container_id);
+        let task_socket = self.task_socket_path(container_id);
         for path in [
-            self.attach_socket_path(container_id),
-            self.task_socket_path(container_id),
+            attach_socket.clone(),
+            task_socket.clone(),
             self.task_dir(container_id).join("attach-io.sock"),
         ] {
             if path.exists() {
                 let _ = fs::remove_file(&path);
             }
+        }
+        if let Some(parent) = attach_socket.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        if let Some(parent) = task_socket.parent() {
+            let _ = fs::remove_dir(parent);
         }
         let task_dir = self.task_dir(container_id);
         if task_dir.exists() {
@@ -900,6 +954,11 @@ impl TaskController for CloudHypervisorBackend {
             }
             if let Some(parent) = rootfs_dir.parent() {
                 let _ = fs::remove_dir(parent);
+            }
+        }
+        if let Some(log_path) = log_path {
+            if log_path.exists() {
+                let _ = fs::remove_file(&log_path);
             }
         }
         Ok(())
@@ -1353,16 +1412,21 @@ fn normalized_hostname(value: Option<&str>) -> Option<String> {
         .map(str::to_string)
 }
 
-fn write_hostname_file(rootfs_dir: &Path, hostname: Option<&str>) -> Result<()> {
-    let Some(hostname) = normalized_hostname(hostname) else {
-        return Ok(());
-    };
+fn validate_hostname(hostname: &str) -> Result<()> {
     if hostname.len() > 64 {
         bail!(
             "container hostname {:?} is too long for Linux UTS hostname (max 64 bytes)",
             hostname
         );
     }
+    Ok(())
+}
+
+fn write_hostname_file(rootfs_dir: &Path, hostname: Option<&str>) -> Result<()> {
+    let Some(hostname) = normalized_hostname(hostname) else {
+        return Ok(());
+    };
+    validate_hostname(&hostname)?;
     let etc_dir = rootfs_dir.join("etc");
     fs::create_dir_all(&etc_dir)
         .with_context(|| format!("failed to create {}", etc_dir.display()))?;
