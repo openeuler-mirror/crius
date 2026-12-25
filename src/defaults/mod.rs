@@ -72,6 +72,8 @@ pub(crate) const CRS_RUN_ANNOTATION_VALUE: &str = "true";
 pub(crate) const CRS_RUN_RM_ANNOTATION: &str = "io.crius.internal/crs-run-rm";
 pub(crate) const CRS_RUN_RM_ANNOTATION_VALUE: &str = "true";
 pub(crate) const CRS_ROOTFS_SIZE_ANNOTATION: &str = "io.crius.internal/rootfs-size-bytes";
+pub(crate) const CRS_PORT_MAPPINGS_ANNOTATION: &str = "io.crius.internal/port-mappings";
+pub(crate) const CRS_HOST_NETWORK_ANNOTATION: &str = "io.crius.internal/host-network";
 
 pub const RANDOM_NAME_LEFT: &[&str] = &[
     "admiring",

@@ -26,6 +26,7 @@ use crate::crs::{
         StreamOptions,
     },
     builders::{build_container_config, parse_local_sysctls},
+    parsers::parse_port_mapping,
     client::CrsClient,
     commands::status::render_and_print,
     context::CliContext,
@@ -37,10 +38,12 @@ use crate::proto::diagnostics::v1::ContainerLogRequest;
 use crate::proto::local::v1::CreateLocalContainerRequest;
 use crate::proto::runtime::v1::{
     AttachRequest, ContainerState, ContainerStatusRequest, CreateContainerRequest, ImageSpec,
-    ImageStatusRequest, PodSandboxConfig, PodSandboxStatusRequest, PullImageRequest,
-    RemoveContainerRequest, StartContainerRequest, StopContainerRequest,
+    ImageStatusRequest, PodSandboxConfig, PodSandboxStatusRequest, PortMapping, Protocol,
+    PullImageRequest, RemoveContainerRequest, StartContainerRequest, StopContainerRequest,
 };
 use crate::defaults::{
+    CRS_HOST_NETWORK_ANNOTATION,
+    CRS_PORT_MAPPINGS_ANNOTATION,
     CRS_RUN_ANNOTATION,
     CRS_RUN_ANNOTATION_VALUE,
     CRS_RUN_RM_ANNOTATION,
@@ -65,6 +68,8 @@ struct RunPlan {
     cgroup_parent: Option<String>,
     sysctls: Vec<String>,
     hostname: Option<String>,
+    port_mappings: Vec<PortMapping>,
+    host_network: bool,
     container_options: ContainerCreateOptions,
 }
 
@@ -199,6 +204,16 @@ impl RunPlan {
             )
             .with_command("crs run"));
         }
+        let port_mappings = args
+            .pod_options
+            .publish
+            .iter()
+            .map(|value| {
+                parse_port_mapping(value).map_err(|error| {
+                    CliError::invalid_input(error).with_command("crs run")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         Ok(Self {
             image: args.image,
@@ -221,6 +236,8 @@ impl RunPlan {
             cgroup_parent: args.pod_options.cgroup_parent,
             sysctls: args.pod_options.sysctls,
             hostname: args.pod_options.hostname,
+            port_mappings,
+            host_network: args.pod_options.host_network,
             container_options: run_container_options(
                 args.container_options,
                 args.stdin,
@@ -393,6 +410,40 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
         config.annotations.insert(
             CRS_RUN_RM_ANNOTATION.to_string(),
             CRS_RUN_RM_ANNOTATION_VALUE.to_string(),
+        );
+    }
+    if plan.host_network {
+        config.annotations.insert(
+            CRS_HOST_NETWORK_ANNOTATION.to_string(),
+            "true".to_string(),
+        );
+    }
+    if !plan.port_mappings.is_empty() {
+        let mappings: Vec<serde_json::Value> = plan
+            .port_mappings
+            .iter()
+            .map(|mapping| {
+                let protocol = if mapping.protocol == Protocol::Udp as i32 {
+                    "udp"
+                } else if mapping.protocol == Protocol::Sctp as i32 {
+                    "sctp"
+                } else {
+                    "tcp"
+                };
+                serde_json::json!({
+                    "host_ip": mapping.host_ip,
+                    "host_port": mapping.host_port,
+                    "container_port": mapping.container_port,
+                    "protocol": protocol,
+                })
+            })
+            .collect();
+        let encoded = serde_json::to_string(&mappings).map_err(|error| {
+            CliError::internal(format!("failed to encode port mappings: {error}"))
+        })?;
+        config.annotations.insert(
+            CRS_PORT_MAPPINGS_ANNOTATION.to_string(),
+            encoded,
         );
     }
     let sysctls = parse_local_sysctls(&plan.sysctls).map_err(CliError::invalid_input)?;

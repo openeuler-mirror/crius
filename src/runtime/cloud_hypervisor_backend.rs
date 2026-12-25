@@ -63,6 +63,10 @@ const EXIT_MARKER: &str = "CRIUS_EXIT:";
 const GUEST_AGENT_PORT: u32 = 1024;
 const GUEST_AGENT_PATH: &str = "crius-agent.py";
 const MAX_EXEC_OUTPUT_BYTES: usize = 80 * 1024 * 1024;
+const DEFAULT_NETWORK_BRIDGE: &str = "crius0";
+const DEFAULT_NETWORK_SUBNET_PREFIX: &str = "10.200.0";
+const DEFAULT_NETWORK_GATEWAY: &str = "10.200.0.1";
+const DEFAULT_NETWORK_PREFIX_LEN: u8 = 24;
 const GUEST_AGENT_SCRIPT: &str = r##"#!/usr/bin/env python3
 import os
 import socket
@@ -269,6 +273,7 @@ struct SharedRuntimeState {
     exit_codes: Mutex<HashMap<String, i32>>,
     attach_clients: Mutex<HashMap<String, Vec<UnixStream>>>,
     virtiofs_children: Mutex<HashMap<String, Vec<Child>>>,
+    network_lock: Mutex<bool>,
     exec_lock: Mutex<()>,
 }
 
@@ -319,6 +324,8 @@ struct CloudHypervisorTaskState {
     working_dir: Option<PathBuf>,
     #[serde(default)]
     mounts: Vec<CloudHypervisorMount>,
+    #[serde(default)]
+    network: Option<CloudHypervisorNetwork>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -326,6 +333,31 @@ struct CloudHypervisorMount {
     source: PathBuf,
     destination: PathBuf,
     read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloudHypervisorNetwork {
+    ip: String,
+    prefix: u8,
+    gateway: String,
+    tap_name: String,
+    mac: String,
+    #[serde(default)]
+    port_mappings: Vec<CloudHypervisorPortMapping>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CloudHypervisorPortMapping {
+    #[serde(default)]
+    host_ip: String,
+    host_port: u16,
+    container_port: u16,
+    #[serde(default = "default_port_protocol")]
+    protocol: String,
+}
+
+fn default_port_protocol() -> String {
+    "tcp".to_string()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -500,6 +532,210 @@ impl CloudHypervisorBackend {
             );
         }
         Ok(())
+    }
+
+    fn prepare_network_config(
+        &self,
+        container_id: &str,
+        config: &ContainerConfig,
+    ) -> Result<Option<CloudHypervisorNetwork>> {
+        let host_network = config.annotations.iter().any(|(key, value)| {
+            key.as_str() == crate::defaults::CRS_HOST_NETWORK_ANNOTATION
+                && value.trim().eq_ignore_ascii_case("true")
+        });
+        if host_network {
+            bail!("cloud-hypervisor backend does not support --host-network yet");
+        }
+        let port_mappings = parse_port_mappings(config)?;
+        let _network_guard = self
+            .shared
+            .network_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cloud-hypervisor network lock poisoned"))?;
+        let mut used_ips = Vec::new();
+        if let Some(base_dir) = self.task_dir(container_id).parent() {
+            if let Ok(entries) = fs::read_dir(base_dir) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy() == container_id {
+                        continue;
+                    }
+                    let state_path = entry.path().join("state.json");
+                    let Ok(raw) = fs::read_to_string(state_path) else {
+                        continue;
+                    };
+                    let Ok(state) = serde_json::from_str::<CloudHypervisorTaskState>(&raw) else {
+                        continue;
+                    };
+                    if let Some(network) = state.network {
+                        used_ips.push(network.ip);
+                    }
+                }
+            }
+        }
+        let Some(octet) = (2u8..=254u8).find(|octet| {
+            let candidate = format!("{DEFAULT_NETWORK_SUBNET_PREFIX}.{octet}");
+            !used_ips.iter().any(|existing| existing == &candidate)
+        }) else {
+            bail!("no free microvm IP addresses in 10.200.0.0/24");
+        };
+        let ip = format!("{DEFAULT_NETWORK_SUBNET_PREFIX}.{octet}");
+        let tap_name = format!("tap-{}", &container_id[..container_id.len().min(8)]);
+        let mac = format!("52:54:00:10:20:{octet:02x}");
+        Ok(Some(CloudHypervisorNetwork {
+            ip,
+            prefix: DEFAULT_NETWORK_PREFIX_LEN,
+            gateway: DEFAULT_NETWORK_GATEWAY.to_string(),
+            tap_name,
+            mac,
+            port_mappings,
+        }))
+    }
+
+    fn ensure_host_network(&self) -> Result<()> {
+        let mut ready = self
+            .shared
+            .network_lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("cloud-hypervisor network lock poisoned"))?;
+        if *ready {
+            return Ok(());
+        }
+        if !net_link_exists(DEFAULT_NETWORK_BRIDGE)? {
+            run_ip_command(&["link", "add", DEFAULT_NETWORK_BRIDGE, "type", "bridge"])?;
+        }
+        let addr_output = run_ip_command(&["addr", "show", "dev", DEFAULT_NETWORK_BRIDGE])?;
+        if !addr_output.contains("10.200.0.1/") {
+            run_ip_command(&[
+                "addr",
+                "add",
+                "10.200.0.1/24",
+                "dev",
+                DEFAULT_NETWORK_BRIDGE,
+            ])?;
+        }
+        run_ip_command(&["link", "set", DEFAULT_NETWORK_BRIDGE, "up"])?;
+        let _ = fs::write("/proc/sys/net/ipv4/ip_forward", "1");
+        let _ = fs::write("/proc/sys/net/ipv4/conf/all/route_localnet", "1");
+        let _ = fs::write(
+            format!("/proc/sys/net/ipv4/conf/{DEFAULT_NETWORK_BRIDGE}/route_localnet"),
+            "1",
+        );
+        ensure_iptables_rule(
+            &[
+                "-t",
+                "nat",
+                "-C",
+                "POSTROUTING",
+                "-s",
+                "10.200.0.0/24",
+                "!",
+                "-o",
+                DEFAULT_NETWORK_BRIDGE,
+                "-j",
+                "MASQUERADE",
+            ],
+            &[
+                "-t",
+                "nat",
+                "-A",
+                "POSTROUTING",
+                "-s",
+                "10.200.0.0/24",
+                "!",
+                "-o",
+                DEFAULT_NETWORK_BRIDGE,
+                "-j",
+                "MASQUERADE",
+            ],
+        )?;
+        ensure_iptables_rule(
+            &[
+                "-t",
+                "nat",
+                "-C",
+                "POSTROUTING",
+                "-s",
+                "127.0.0.1",
+                "-o",
+                DEFAULT_NETWORK_BRIDGE,
+                "-j",
+                "MASQUERADE",
+            ],
+            &[
+                "-t",
+                "nat",
+                "-A",
+                "POSTROUTING",
+                "-s",
+                "127.0.0.1",
+                "-o",
+                DEFAULT_NETWORK_BRIDGE,
+                "-j",
+                "MASQUERADE",
+            ],
+        )?;
+        ensure_iptables_rule(
+            &["-C", "FORWARD", "-i", DEFAULT_NETWORK_BRIDGE, "-j", "ACCEPT"],
+            &[
+                "-I",
+                "FORWARD",
+                "1",
+                "-i",
+                DEFAULT_NETWORK_BRIDGE,
+                "-j",
+                "ACCEPT",
+            ],
+        )?;
+        ensure_iptables_rule(
+            &["-C", "FORWARD", "-o", DEFAULT_NETWORK_BRIDGE, "-j", "ACCEPT"],
+            &[
+                "-I",
+                "FORWARD",
+                "1",
+                "-o",
+                DEFAULT_NETWORK_BRIDGE,
+                "-j",
+                "ACCEPT",
+            ],
+        )?;
+        *ready = true;
+        Ok(())
+    }
+
+    fn setup_container_network(&self, state: &CloudHypervisorTaskState) -> Result<()> {
+        let Some(network) = state.network.as_ref() else {
+            return Ok(());
+        };
+        self.ensure_host_network()?;
+        let _ = self.delete_tap(&network.tap_name);
+        let batch = format!(
+            "tuntap add dev {tap} mode tap\nlink set dev {tap} master {bridge} up\n",
+            tap = network.tap_name,
+            bridge = DEFAULT_NETWORK_BRIDGE
+        );
+        run_ip_command_with_stdin(&["-batch", "-"], &batch)
+            .with_context(|| format!("failed to create tap {}", network.tap_name))?;
+        for mapping in &network.port_mappings {
+            if let Err(err) = add_dnat_rules(network, mapping) {
+                self.cleanup_container_network(state);
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn cleanup_container_network(&self, state: &CloudHypervisorTaskState) {
+        let Some(network) = state.network.as_ref() else {
+            return;
+        };
+        for mapping in &network.port_mappings {
+            let _ = remove_dnat_rules(network, mapping);
+        }
+        let _ = self.delete_tap(&network.tap_name);
+    }
+
+    fn delete_tap(&self, tap_name: &str) -> Result<()> {
+        run_ip_command(&["link", "del", "dev", tap_name]).map(|_| ())
     }
 
     fn virtiofsd_binary(&self) -> PathBuf {
@@ -686,6 +922,14 @@ impl CloudHypervisorBackend {
             command
                 .arg("--fs")
                 .arg(format!("tag=criusfs{index},socket={}", socket.display()));
+        }
+        if let Some(network) = state.network.as_ref() {
+            command.arg("--net").arg(format!(
+                "tap={},mac={},num_queues={},queue_size=256,offload_tso=on,offload_csum=on",
+                network.tap_name,
+                network.mac,
+                (vcpus.max(1) as u16) * 2
+            ));
         }
         command
             .arg("--cmdline")
@@ -1078,6 +1322,11 @@ impl TaskController for CloudHypervisorBackend {
             &self.rootfs_snapshotter,
         )?;
         let prepared_mounts = prepare_microvm_mounts(&config.rootfs, &config.mounts)?;
+        let network = self.prepare_network_config(container_id, config)?;
+        if network.is_some() {
+            write_guest_resolv_conf(&config.rootfs)?;
+        }
+        write_network_script(&config.rootfs, network.as_ref())?;
         write_mount_script(&config.rootfs, &prepared_mounts)?;
         write_init_script(&config.rootfs, config)?;
 
@@ -1153,6 +1402,7 @@ impl TaskController for CloudHypervisorBackend {
             env: config.env.clone(),
             working_dir: config.working_dir.clone(),
             mounts: prepared_mounts,
+            network,
         };
         self.write_state(&state)?;
         create_cleanup.armed = false;
@@ -1192,9 +1442,14 @@ impl TaskController for CloudHypervisorBackend {
             let _ = fs::remove_file(state.state_dir.join("vsock.sock"));
         }
         self.start_virtiofsd(&state)?;
+        if let Err(err) = self.setup_container_network(&state) {
+            self.stop_virtiofsd(container_id);
+            return Err(err);
+        }
         let child = match self.spawn_hypervisor(&state) {
             Ok(child) => child,
             Err(err) => {
+                self.cleanup_container_network(&state);
                 self.stop_virtiofsd(container_id);
                 return Err(err);
             }
@@ -1213,6 +1468,7 @@ impl TaskController for CloudHypervisorBackend {
                 let _ = child.wait();
             }
             tasks.remove(container_id);
+            self.cleanup_container_network(&state);
             self.stop_virtiofsd(container_id);
             return Err(err);
         }
@@ -1221,6 +1477,7 @@ impl TaskController for CloudHypervisorBackend {
         std::thread::sleep(STARTUP_GRACE_PERIOD);
         let mut tasks = self.lock_tasks()?;
         let Some(child) = tasks.get_mut(container_id) else {
+            self.cleanup_container_network(&state);
             self.stop_virtiofsd(container_id);
             return Ok(());
         };
@@ -1231,6 +1488,7 @@ impl TaskController for CloudHypervisorBackend {
                     Some(Self::exit_status_code(status)),
                     &mut tasks,
                 )?;
+                self.cleanup_container_network(&state);
                 self.stop_virtiofsd(container_id);
                 bail!(
                     "cloud-hypervisor process for task {container_id} exited during startup: {status}"
@@ -1239,6 +1497,7 @@ impl TaskController for CloudHypervisorBackend {
             Ok(None) => {}
             Err(err) => {
                 self.mark_stopped_locked(&mut state, None, &mut tasks)?;
+                self.cleanup_container_network(&state);
                 self.stop_virtiofsd(container_id);
                 return Err(err).with_context(|| {
                     format!("failed to inspect cloud-hypervisor task {container_id} after start")
@@ -1256,6 +1515,7 @@ impl TaskController for CloudHypervisorBackend {
         })?;
         let mut state = self.reconcile_running_state(state)?;
         if state.status == CloudHypervisorTaskStatus::Stopped {
+            self.cleanup_container_network(&state);
             self.stop_virtiofsd(container_id);
             return Ok(());
         }
@@ -1277,6 +1537,7 @@ impl TaskController for CloudHypervisorBackend {
             }
         }
         let result = self.mark_stopped(&mut state, exit_code);
+        self.cleanup_container_network(&state);
         self.stop_virtiofsd(container_id);
         result
     }
@@ -1296,6 +1557,9 @@ impl TaskController for CloudHypervisorBackend {
             }
         }
         self.reap_task(container_id);
+        if let Some(state) = state.as_ref() {
+            self.cleanup_container_network(state);
+        }
         self.stop_virtiofsd(container_id);
         self.clear_attach_clients(container_id);
         if let Ok(mut exits) = self.shared.exit_codes.lock() {
@@ -1949,6 +2213,274 @@ fn write_mount_script(rootfs_dir: &Path, mounts: &[CloudHypervisorMount]) -> Res
     Ok(())
 }
 
+fn write_network_script(
+    rootfs_dir: &Path,
+    network: Option<&CloudHypervisorNetwork>,
+) -> Result<()> {
+    let script_path = rootfs_dir.join("crius-net.sh");
+    if let Some(network) = network {
+        let script = format!(
+            "#!/bin/sh\n\
+IP_BIN=\"$(command -v ip 2>/dev/null || echo /usr/sbin/ip)\"\n\
+IFACE=eth0\n\
+if ! \"$IP_BIN\" link show \"$IFACE\" >/dev/null 2>&1; then\n\
+  for __candidate in ens3 enp0s2 enp0s3; do\n\
+    if \"$IP_BIN\" link show \"$__candidate\" >/dev/null 2>&1; then IFACE=\"$__candidate\"; break; fi\n\
+  done\n\
+fi\n\
+\"$IP_BIN\" link set lo up 2>/dev/null || true\n\
+\"$IP_BIN\" link set \"$IFACE\" up 2>/dev/null || true\n\
+\"$IP_BIN\" addr add {}/{} dev \"$IFACE\" 2>/dev/null || true\n\
+\"$IP_BIN\" route add default via {} 2>/dev/null || true\n",
+            network.ip, network.prefix, network.gateway
+        );
+        let _ = fs::remove_file(&script_path);
+        fs::write(&script_path, script).with_context(|| {
+            format!(
+                "failed to write microvm network script {}",
+                script_path.display()
+            )
+        })?;
+        let mut permissions = fs::metadata(&script_path)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&script_path, permissions)?;
+    } else {
+        let _ = fs::remove_file(&script_path);
+    }
+    Ok(())
+}
+
+fn write_guest_resolv_conf(rootfs_dir: &Path) -> Result<()> {
+    let Ok(content) = fs::read_to_string("/etc/resolv.conf") else {
+        return Ok(());
+    };
+    if content.trim().is_empty() {
+        return Ok(());
+    }
+    let etc_dir = rootfs_dir.join("etc");
+    fs::create_dir_all(&etc_dir)
+        .with_context(|| format!("failed to create guest {}", etc_dir.display()))?;
+    let path = etc_dir.join("resolv.conf");
+    let _ = fs::remove_file(&path);
+    fs::write(&path, content)
+        .with_context(|| format!("failed to write guest resolv.conf {}", path.display()))?;
+    let mut permissions = fs::metadata(&path)?.permissions();
+    permissions.set_mode(0o644);
+    fs::set_permissions(&path, permissions)?;
+    Ok(())
+}
+
+fn parse_port_mappings(config: &ContainerConfig) -> Result<Vec<CloudHypervisorPortMapping>> {
+    let Some(raw) = config
+        .annotations
+        .iter()
+        .find(|(key, _)| key.as_str() == crate::defaults::CRS_PORT_MAPPINGS_ANNOTATION)
+        .map(|(_, value)| value)
+    else {
+        return Ok(Vec::new());
+    };
+    let mappings: Vec<CloudHypervisorPortMapping> = serde_json::from_str(raw.trim())
+        .map_err(|error| anyhow::anyhow!("invalid port mappings annotation: {error}"))?;
+    for mapping in &mappings {
+        if mapping.host_port == 0 || mapping.container_port == 0 {
+            bail!("port mapping ports must be between 1 and 65535");
+        }
+        let protocol = mapping.protocol.to_ascii_lowercase();
+        if protocol != "tcp" && protocol != "udp" {
+            bail!(
+                "port mapping protocol {} is not supported by microvm backend (use tcp or udp)",
+                mapping.protocol
+            );
+        }
+    }
+    Ok(mappings)
+}
+
+fn ip_binary() -> PathBuf {
+    for candidate in [
+        PathBuf::from("/usr/sbin/ip"),
+        PathBuf::from("/sbin/ip"),
+        PathBuf::from("/usr/bin/ip"),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("ip")
+}
+
+fn iptables_binary() -> PathBuf {
+    for candidate in [
+        PathBuf::from("/usr/sbin/iptables"),
+        PathBuf::from("/sbin/iptables"),
+        PathBuf::from("/usr/bin/iptables"),
+    ] {
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("iptables")
+}
+
+fn run_net_command(binary: &Path, args: &[&str], stdin_data: Option<&str>) -> Result<String> {
+    let mut command = Command::new(binary);
+    command
+        .args(args)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("failed to execute {}", binary.display()))?;
+    if let Some(data) = stdin_data {
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(data.as_bytes()).with_context(|| {
+                format!("failed to write stdin for {}", binary.display())
+            })?;
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("failed to wait for {}", binary.display()))?;
+    if !output.status.success() {
+        bail!(
+            "{} {} failed: {}",
+            binary.display(),
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_ip_command(args: &[&str]) -> Result<String> {
+    run_net_command(&ip_binary(), args, None)
+}
+
+fn run_ip_command_with_stdin(args: &[&str], input: &str) -> Result<String> {
+    run_net_command(&ip_binary(), args, Some(input))
+}
+
+fn run_iptables_command(args: &[&str]) -> Result<String> {
+    run_net_command(&iptables_binary(), args, None)
+}
+
+fn net_link_exists(name: &str) -> Result<bool> {
+    let output = Command::new(ip_binary())
+        .args(["link", "show", "dev", name])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .with_context(|| "failed to execute ip link show")?;
+    Ok(output.success())
+}
+
+fn ensure_iptables_rule(check_args: &[&str], add_args: &[&str]) -> Result<()> {
+    let exists = Command::new(iptables_binary())
+        .args(check_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if exists {
+        return Ok(());
+    }
+    run_iptables_command(add_args).map(|_| ())
+}
+
+fn add_dnat_rules(
+    network: &CloudHypervisorNetwork,
+    mapping: &CloudHypervisorPortMapping,
+) -> Result<()> {
+    let protocol = mapping.protocol.to_ascii_lowercase();
+    if protocol != "tcp" && protocol != "udp" {
+        bail!(
+            "port mapping protocol {} is not supported by microvm backend (use tcp or udp)",
+            mapping.protocol
+        );
+    }
+    let host_port = mapping.host_port.to_string();
+    let destination = format!("{}:{}", network.ip, mapping.container_port);
+    for chain in ["PREROUTING", "OUTPUT"] {
+        let check_args = vec![
+            "-t",
+            "nat",
+            "-C",
+            chain,
+            "-p",
+            protocol.as_str(),
+            "-m",
+            "addrtype",
+            "--dst-type",
+            "LOCAL",
+            "--dport",
+            host_port.as_str(),
+            "-j",
+            "DNAT",
+            "--to-destination",
+            destination.as_str(),
+        ];
+        let add_args = vec![
+            "-t",
+            "nat",
+            "-A",
+            chain,
+            "-p",
+            protocol.as_str(),
+            "-m",
+            "addrtype",
+            "--dst-type",
+            "LOCAL",
+            "--dport",
+            host_port.as_str(),
+            "-j",
+            "DNAT",
+            "--to-destination",
+            destination.as_str(),
+        ];
+        ensure_iptables_rule(&check_args, &add_args)?;
+    }
+    Ok(())
+}
+
+fn remove_dnat_rules(
+    network: &CloudHypervisorNetwork,
+    mapping: &CloudHypervisorPortMapping,
+) -> Result<()> {
+    let protocol = mapping.protocol.to_ascii_lowercase();
+    let host_port = mapping.host_port.to_string();
+    let destination = format!("{}:{}", network.ip, mapping.container_port);
+    for chain in ["PREROUTING", "OUTPUT"] {
+        let args = vec![
+            "-t",
+            "nat",
+            "-D",
+            chain,
+            "-p",
+            protocol.as_str(),
+            "-m",
+            "addrtype",
+            "--dst-type",
+            "LOCAL",
+            "--dport",
+            host_port.as_str(),
+            "-j",
+            "DNAT",
+            "--to-destination",
+            destination.as_str(),
+        ];
+        let _ = run_iptables_command(&args);
+    }
+    Ok(())
+}
+
 fn write_guest_agent_script(rootfs_dir: &Path) -> Result<()> {
     let agent_path = rootfs_dir.join(GUEST_AGENT_PATH);
     let _ = fs::remove_file(&agent_path);
@@ -1998,6 +2530,7 @@ fn render_init_script(
         }
         script.push_str(&format!("export {}={}\n", key, shell_quote(value)));
     }
+    script.push_str("if [ -f /crius-net.sh ]; then /bin/sh /crius-net.sh || true; fi\n");
     script.push_str("if [ -f /crius-mounts.py ] && command -v python3 >/dev/null 2>&1; then\n");
     script.push_str("  python3 /crius-mounts.py || true\n");
     script.push_str("fi\n");
