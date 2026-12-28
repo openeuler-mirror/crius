@@ -388,6 +388,52 @@ pub struct RuncRuntime {
     cgroup_driver: CgroupDriverConfig,
 }
 
+/// 确保镜像 cached rootfs 存在并完成 microvm 基础布局，但不为容器克隆 rootfs。
+pub(crate) fn ensure_microvm_cached_rootfs(
+    image_storage_root: &Path,
+    state_db_path: Option<&Path>,
+    image_ref: &str,
+    snapshotter_name: &str,
+) -> Result<PathBuf> {
+    use crate::image::snapshotter::{FilesystemSnapshotter, SnapshotMode, Snapshotter};
+
+    if snapshotter_name.trim() != "internal-cached-rootfs" {
+        return Err(anyhow::anyhow!(
+            "cached microvm rootfs requires internal-cached-rootfs snapshotter (got {:?})",
+            snapshotter_name
+        ));
+    }
+    if image_ref.trim().is_empty() {
+        return Err(anyhow::anyhow!("container image reference must not be empty"));
+    }
+    let state_db_path = state_db_path.map(Path::to_path_buf);
+    let snapshotter = FilesystemSnapshotter::new(
+        SnapshotMode::InternalCachedRootfs,
+        image_storage_root,
+        crate::image::metadata_store::FilesystemImageMetadataStore::new(
+            image_storage_root,
+            Vec::new(),
+            state_db_path.clone(),
+        ),
+        crate::image::content_store::FsContentStore::new_with_ledger(
+            image_storage_root,
+            state_db_path.clone(),
+        )
+        .with_context(|| {
+            format!(
+                "FsContentStore::new_with_ledger failed: root={}",
+                image_storage_root.display()
+            )
+        })?,
+        state_db_path,
+    );
+    let cached_rootfs = snapshotter
+        .ensure_cached_rootfs(image_ref)
+        .with_context(|| format!("failed to prepare cached rootfs for image {image_ref}"))?;
+    ensure_microvm_base_layout(&cached_rootfs)?;
+    Ok(cached_rootfs)
+}
+
 /// 为无 pod 微虚拟机容器准备 rootfs（从镜像 storage 解包）。
 pub(crate) fn prepare_microvm_rootfs(
     image_storage_root: &Path,

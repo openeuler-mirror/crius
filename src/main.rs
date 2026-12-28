@@ -72,6 +72,26 @@ struct Args {
     /// Write the built-in default configuration as TOML to the given path and exit.
     #[clap(long, value_name = "PATH", conflicts_with = "dump_default_config")]
     write_default_config: Option<PathBuf>,
+
+    /// Build a generic microvm base initramfs cpio from a local image and exit.
+    #[clap(long, value_name = "PATH")]
+    build_microvm_base_initramfs: Option<PathBuf>,
+
+    /// Local image reference used to build the generic microvm base initramfs.
+    #[clap(long, value_name = "IMAGE", requires = "build_microvm_base_initramfs")]
+    base_image: Option<String>,
+
+    /// Image storage root used to build the generic microvm base initramfs.
+    #[clap(long, value_name = "PATH")]
+    base_image_storage_root: Option<PathBuf>,
+
+    /// Snapshotter name used to build the generic microvm base initramfs.
+    #[clap(long, value_name = "NAME")]
+    base_snapshotter: Option<String>,
+
+    /// Optional state database path used to build the generic microvm base initramfs.
+    #[clap(long, value_name = "PATH")]
+    base_state_db: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -80,6 +100,28 @@ async fn main() -> Result<(), Error> {
 
     if args.dump_default_config || args.write_default_config.is_some() {
         handle_default_config_export(&args)?;
+        return Ok(());
+    }
+    if let Some(output_path) = args.build_microvm_base_initramfs.as_ref() {
+        let image = args.base_image.clone().ok_or_else(|| {
+            anyhow::anyhow!("--base-image is required with --build-microvm-base-initramfs")
+        })?;
+        let image_storage_root = args
+            .base_image_storage_root
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("/var/lib/containers/storage"));
+        let snapshotter = args
+            .base_snapshotter
+            .clone()
+            .unwrap_or_else(|| "internal-cached-rootfs".to_string());
+        crius::runtime::cloud_hypervisor_backend::build_microvm_base_initramfs(
+            &image,
+            &image_storage_root,
+            args.base_state_db.as_deref(),
+            &snapshotter,
+            output_path,
+        )?;
+        println!("built microvm base initramfs: {}", output_path.display());
         return Ok(());
     }
     
