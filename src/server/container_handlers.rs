@@ -1140,6 +1140,9 @@ impl RuntimeServiceImpl {
             containers.len()
         );
         drop(containers);
+        if let Ok(mut removed) = self.removed_container_ids.lock() {
+            removed.remove(&created_id);
+        }
 
         let state = match container.state {
             x if x == ContainerState::ContainerCreated as i32 => {

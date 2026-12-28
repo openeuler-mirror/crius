@@ -357,11 +357,6 @@ impl RuntimeServiceImpl {
     }
 
     async fn resolve_container_id(&self, requested_id: &str) -> Result<String, Status> {
-        if let Ok(removed) = self.removed_container_ids.lock() {
-            if removed.contains(requested_id) {
-                return Err(Status::not_found("Container not found"));
-            }
-        }
         let containers = self.containers.lock().await;
         if containers.contains_key(requested_id) {
             return Ok(requested_id.to_string());
@@ -387,6 +382,12 @@ impl RuntimeServiceImpl {
                 )))
             }
             _ => {}
+        }
+
+        if let Ok(removed) = self.removed_container_ids.lock() {
+            if removed.contains(requested_id) {
+                return Err(Status::not_found("Container not found"));
+            }
         }
 
         let matches: Vec<String> = containers
