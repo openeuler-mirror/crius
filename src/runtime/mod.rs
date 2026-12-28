@@ -16,8 +16,11 @@ limitations under the License.
 
 
 pub mod backend;
+pub mod cloud_hypervisor_backend;
 pub mod shim_manager;
 pub mod runc_backend;
+
+pub use cloud_hypervisor_backend::{CloudHypervisorBackend, CloudHypervisorBackendOptions};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -383,6 +386,188 @@ pub struct RuncRuntime {
     disable_proc_mount: bool,
     timezone: String,
     cgroup_driver: CgroupDriverConfig,
+}
+
+/// 为无 pod 微虚拟机容器准备 rootfs（从镜像 storage 解包）。
+pub(crate) fn prepare_microvm_rootfs(
+    image_storage_root: &Path,
+    state_db_path: Option<&Path>,
+    image_ref: &str,
+    rootfs_dir: &Path,
+    container_id: &str,
+    snapshotter_name: &str,
+) -> Result<()> {
+    use crate::image::snapshotter::{FilesystemSnapshotter, SnapshotMode, Snapshotter};
+
+    if image_ref.trim().is_empty() {
+        return Err(anyhow::anyhow!("container image reference must not be empty"));
+    }
+    let use_cached_rootfs = snapshotter_name.trim() == "internal-cached-rootfs";
+    let mode = if use_cached_rootfs {
+        SnapshotMode::InternalCachedRootfs
+    } else {
+        SnapshotMode::InternalOverlayUntar
+    };
+    let state_db_path = state_db_path.map(Path::to_path_buf);
+    let snapshotter = FilesystemSnapshotter::new(
+        mode,
+        image_storage_root,
+        crate::image::metadata_store::FilesystemImageMetadataStore::new(
+            image_storage_root,
+            Vec::new(),
+            state_db_path.clone(),
+        ),
+        crate::image::content_store::FsContentStore::new_with_ledger(
+            image_storage_root,
+            state_db_path.clone(),
+        )
+        .with_context(|| {
+            format!(
+                "FsContentStore::new_with_ledger failed: root={}",
+                image_storage_root.display()
+            )
+        })?,
+        state_db_path,
+    );
+    if use_cached_rootfs {
+        let cached_rootfs = snapshotter
+            .ensure_cached_rootfs(image_ref)
+            .with_context(|| format!("failed to prepare cached rootfs for image {image_ref}"))?;
+        ensure_microvm_base_layout(&cached_rootfs)?;
+        clone_microvm_rootfs_tree(&cached_rootfs, rootfs_dir)?;
+        info!(
+            "Prepared microvm rootfs for container {} from cached image {} ({})",
+            container_id,
+            image_ref,
+            cached_rootfs.display()
+        );
+    } else {
+        snapshotter
+            .prepare(container_id, image_ref, rootfs_dir)
+            .with_context(|| {
+                format!(
+                    "snapshotter.prepare failed: image_ref={image_ref}, rootfs={}",
+                    rootfs_dir.display()
+                )
+            })?;
+        ensure_microvm_base_layout(rootfs_dir)?;
+        info!(
+            "Prepared microvm rootfs for container {} from image {}",
+            container_id, image_ref
+        );
+    }
+    Ok(())
+}
+
+fn ensure_microvm_base_layout(rootfs_dir: &Path) -> Result<()> {
+    for dir in ["dev", "proc", "sys", "tmp"] {
+        std::fs::create_dir_all(rootfs_dir.join(dir))
+            .with_context(|| format!("failed to create /{dir} in microvm base rootfs"))?;
+    }
+    for (name, major, minor) in [("null", 1, 3), ("console", 5, 1), ("kmsg", 1, 11)] {
+        let device = rootfs_dir.join("dev").join(name);
+        if device.exists() {
+            continue;
+        }
+        mknod(
+            &device,
+            SFlag::S_IFCHR,
+            Mode::from_bits_truncate(0o666),
+            makedev(major, minor),
+        )
+        .with_context(|| format!("failed to create /dev/{name} in microvm base rootfs"))?;
+    }
+    Ok(())
+}
+
+fn clone_microvm_rootfs_tree(source: &Path, destination: &Path) -> Result<()> {
+
+    if destination.exists() {
+        std::fs::remove_dir_all(destination)
+            .with_context(|| format!("failed to clean {}", destination.display()))?;
+    }
+    std::fs::create_dir_all(destination)
+        .with_context(|| format!("failed to create {}", destination.display()))?;
+
+    fn clone_entry(source: &Path, destination: &Path) -> Result<()> {
+        use std::os::unix::fs::{symlink, FileTypeExt, MetadataExt, PermissionsExt};
+
+        let metadata = std::fs::symlink_metadata(source)
+            .with_context(|| format!("failed to stat cached rootfs entry {}", source.display()))?;
+        let file_type = metadata.file_type();
+        if file_type.is_socket() {
+            return Ok(());
+        }
+        if file_type.is_dir() {
+            std::fs::create_dir_all(destination)
+                .with_context(|| format!("failed to create {}", destination.display()))?;
+            for entry in std::fs::read_dir(source)
+                .with_context(|| format!("failed to read {}", source.display()))?
+            {
+                let entry = entry?;
+                clone_entry(&entry.path(), &destination.join(entry.file_name()))?;
+            }
+            let _ = std::fs::set_permissions(destination, metadata.permissions());
+            return Ok(());
+        }
+        if file_type.is_symlink() {
+            let target = std::fs::read_link(source)
+                .with_context(|| format!("failed to read symlink {}", source.display()))?;
+            symlink(target, destination)
+                .with_context(|| format!("failed to create symlink {}", destination.display()))?;
+            return Ok(());
+        }
+        if file_type.is_file() {
+            if std::fs::hard_link(source, destination).is_err() {
+                std::fs::copy(source, destination).with_context(|| {
+                    format!(
+                        "failed to copy cached rootfs file {} to {}",
+                        source.display(),
+                        destination.display()
+                    )
+                })?;
+                let _ = std::fs::set_permissions(destination, metadata.permissions());
+            }
+            return Ok(());
+        }
+        if file_type.is_fifo() {
+            nix::unistd::mkfifo(
+                destination,
+                Mode::from_bits_truncate(metadata.mode()),
+            )
+            .with_context(|| format!("failed to create fifo {}", destination.display()))?;
+            return Ok(());
+        }
+        if file_type.is_char_device() || file_type.is_block_device() {
+            let flag = if file_type.is_char_device() {
+                SFlag::S_IFCHR
+            } else {
+                SFlag::S_IFBLK
+            };
+            let rdev = metadata.rdev();
+            unsafe {
+                mknod(
+                    destination,
+                    flag,
+                    Mode::from_bits_truncate(metadata.mode()),
+                    makedev(libc::major(rdev) as u64, libc::minor(rdev) as u64),
+                )
+            }
+            .with_context(|| format!("failed to create device {}", destination.display()))?;
+        }
+        Ok(())
+    }
+
+    let source_metadata = std::fs::symlink_metadata(source)
+        .with_context(|| format!("failed to stat cached rootfs {}", source.display()))?;
+    for entry in std::fs::read_dir(source)
+        .with_context(|| format!("failed to read cached rootfs {}", source.display()))?
+    {
+        let entry = entry?;
+        clone_entry(&entry.path(), &destination.join(entry.file_name()))?;
+    }
+    let _ = std::fs::set_permissions(destination, source_metadata.permissions());
+    Ok(())
 }
 
 impl RuncRuntime {
@@ -3725,6 +3910,7 @@ pub struct NamespacePaths {
 pub enum ContainerStatus {
     Created,
     Running,
+    Paused,
     Stopped(i32), // 退出码
     Unknown,
 }

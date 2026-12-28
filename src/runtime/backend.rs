@@ -17,7 +17,7 @@ limitations under the License.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{anyhow, Result};
 
 use crate::proto::runtime::v1::{
     LinuxContainerResources,
@@ -37,6 +37,13 @@ pub enum RuntimeContextKind {
     DirectTask,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ExecCaptureResult {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit_code: i32,
+}
+
 pub trait TaskController: Send + Sync {
     fn create_container(&self, container_id: &str, config: &ContainerConfig) -> Result<String>;
     fn start_container(&self, container_id: &str) -> Result<()>;
@@ -45,6 +52,15 @@ pub trait TaskController: Send + Sync {
     fn container_status(&self, container_id: &str) -> Result<ContainerStatus>;
     fn reopen_container_log(&self, container_id: &str) -> Result<()>;
     fn exec_in_container(&self, container_id: &str, command: &[String], tty: bool) -> Result<i32>;
+    fn exec_capture(
+        &self,
+        container_id: &str,
+        command: &[String],
+        timeout: Option<u32>,
+    ) -> Result<ExecCaptureResult> {
+        let _ = (container_id, command, timeout);
+        Err(anyhow!("backend does not support exec_capture"))
+    }
     fn update_container_resources(
         &self,
         container_id: &str,

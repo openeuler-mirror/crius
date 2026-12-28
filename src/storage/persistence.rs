@@ -103,6 +103,7 @@ impl PersistenceManager {
         let (state_str, exit_code) = match new_state {
             ContainerStatus::Created => ("created", None),
             ContainerStatus::Running => ("running", None),
+            ContainerStatus::Paused => ("paused", None),
             ContainerStatus::Stopped(code) => ("stopped", Some(code)),
             ContainerStatus::Unknown => ("unknown", None),
         };
@@ -205,6 +206,7 @@ pub fn container_to_record(
     let state_str = match state {
         ContainerStatus::Created => "created",
         ContainerStatus::Running => "running",
+        ContainerStatus::Paused => "paused",
         ContainerStatus::Stopped(code) => {
             return ContainerRecord {
                 id: id.to_string(),
@@ -247,6 +249,7 @@ pub fn record_to_container_status(record: &ContainerRecord) -> ContainerStatus {
     match record.state.as_str() {
         "created" => ContainerStatus::Created,
         "running" => ContainerStatus::Running,
+        "paused" => ContainerStatus::Paused,
         "stopped" => ContainerStatus::Stopped(record.exit_code.unwrap_or(-1)),
         _ => ContainerStatus::Unknown,
     }

@@ -786,6 +786,7 @@ impl RuntimeServiceImpl {
         match runtime_state {
             x if x == ContainerState::ContainerCreated as i32 => "created",
             x if x == ContainerState::ContainerRunning as i32 => "running",
+            x if x == ContainerState::ContainerPaused as i32 => "paused",
             x if x == ContainerState::ContainerExited as i32 => "exited",
             _ => "unknown",
         }
@@ -877,6 +878,7 @@ impl RuntimeServiceImpl {
         let stored_state = container.state;
         if stored_state == ContainerState::ContainerExited as i32
             || stored_state == ContainerState::ContainerRunning as i32
+            || stored_state == ContainerState::ContainerPaused as i32
             || stored_state == ContainerState::ContainerCreated as i32
         {
             return stored_state;
@@ -914,7 +916,13 @@ impl RuntimeServiceImpl {
         }
 
         if let Some(state) = &filter.state {
-            if container.state != state.state {
+            let matched = if state.state == ContainerState::ContainerRunning as i32 {
+                container.state == ContainerState::ContainerRunning as i32
+                    || container.state == ContainerState::ContainerPaused as i32
+            } else {
+                container.state == state.state
+            };
+            if !matched {
                 return false;
             }
         }
@@ -949,6 +957,7 @@ impl RuntimeServiceImpl {
         let live = matches!(
             container.state,
             x if x == ContainerState::ContainerRunning as i32
+                || x == ContainerState::ContainerPaused as i32
                 || x == ContainerState::ContainerCreated as i32
         ) as u8;
         (live, container.created_at)

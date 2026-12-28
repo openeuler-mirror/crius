@@ -367,6 +367,28 @@ impl RuntimeServiceImpl {
             return Ok(requested_id.to_string());
         }
 
+        let name_matches: Vec<String> = containers
+            .iter()
+            .filter_map(|(id, container)| {
+                container
+                    .metadata
+                    .as_ref()
+                    .map(|metadata| metadata.name.as_str())
+                    .filter(|name| !name.is_empty() && *name == requested_id)
+                    .map(|_| id.clone())
+            })
+            .collect();
+        match name_matches.len() {
+            1 => return Ok(name_matches[0].clone()),
+            n if n > 1 => {
+                return Err(Status::invalid_argument(format!(
+                    "ambiguous container name: {}",
+                    requested_id
+                )))
+            }
+            _ => {}
+        }
+
         let matches: Vec<String> = containers
             .keys()
             .filter(|id| id.starts_with(requested_id))
@@ -609,6 +631,10 @@ impl RuntimeServiceImpl {
             x if x == ContainerState::ContainerRunning as i32 => {
                 ("Running".to_string(), "container is running".to_string())
             }
+            x if x == ContainerState::ContainerPaused as i32 => (
+                "Paused".to_string(),
+                "container is paused".to_string(),
+            ),
             x if x == ContainerState::ContainerExited as i32 => {
                 let reason = if exit_code == 0 {
                     "Completed"
@@ -735,7 +761,7 @@ impl RuntimeServiceImpl {
             return Ok(Some(requested_id.to_string()));
         }
 
-        let matches: Vec<String> = records
+        let active_records: Vec<_> = records
             .into_iter()
             .filter(|record| {
                 self.removed_container_ids
@@ -744,13 +770,41 @@ impl RuntimeServiceImpl {
                     .map(|removed| !removed.contains(&record.id))
                     .unwrap_or(true)
             })
-            .filter(|record| record.id.starts_with(requested_id))
-            .map(|record| record.id)
             .collect();
+        let mut name_matches = Vec::new();
+        let mut prefix_matches = Vec::new();
+        for record in &active_records {
+            if record.id.starts_with(requested_id) {
+                prefix_matches.push(record.id.clone());
+            }
+            let Ok(annotations) =
+                serde_json::from_str::<HashMap<String, String>>(&record.annotations)
+            else {
+                continue;
+            };
+            if let Some(state) = Self::read_internal_state::<StoredContainerState>(
+                &annotations,
+                INTERNAL_CONTAINER_STATE_KEY,
+            ) {
+                if state.metadata_name.as_deref() == Some(requested_id) {
+                    name_matches.push(record.id.clone());
+                }
+            }
+        }
+        match name_matches.len() {
+            1 => return Ok(Some(name_matches[0].clone())),
+            n if n > 1 => {
+                return Err(Status::invalid_argument(format!(
+                    "ambiguous container name: {}",
+                    requested_id
+                )))
+            }
+            _ => {}
+        }
 
-        match matches.len() {
+        match prefix_matches.len() {
             0 => Ok(None),
-            1 => Ok(matches.into_iter().next()),
+            1 => Ok(prefix_matches.into_iter().next()),
             _ => Err(Status::invalid_argument(format!(
                 "ambiguous container id prefix: {}",
                 requested_id
@@ -780,6 +834,7 @@ impl RuntimeServiceImpl {
         match status {
             ContainerStatus::Created => ContainerState::ContainerCreated as i32,
             ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+            ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
             ContainerStatus::Stopped(_) => ContainerState::ContainerExited as i32,
             ContainerStatus::Unknown => ContainerState::ContainerUnknown as i32,
         }
@@ -789,6 +844,7 @@ impl RuntimeServiceImpl {
         match status {
             ContainerStatus::Created => "created",
             ContainerStatus::Running => "running",
+            ContainerStatus::Paused => "paused",
             ContainerStatus::Stopped(_) => "stopped",
             ContainerStatus::Unknown => "unknown",
         }
@@ -868,6 +924,7 @@ impl RuntimeServiceImpl {
             state: match crate::storage::persistence::record_to_container_status(record) {
                 crate::runtime::ContainerStatus::Created => ContainerState::ContainerCreated as i32,
                 crate::runtime::ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+                crate::runtime::ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
                 crate::runtime::ContainerStatus::Stopped(_) => {
                     ContainerState::ContainerExited as i32
                 }

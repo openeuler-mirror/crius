@@ -66,6 +66,12 @@ pub enum Command {
     Exec(ExecArgs),
     Stop(StopArgs),
     Rm(RemoveArgs),
+    Pause {
+        target: String,
+    },
+    Resume {
+        target: String,
+    },
     Logs(ContainerLogsArgs),
     Pull(ImagePullArgs),
     Rmi {
@@ -96,6 +102,12 @@ pub enum ContainerCommand {
         id: String,
         #[arg(short = 't', long = "time", alias = "timeout", value_name = "SECONDS")]
         timeout: Option<u32>,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
     },
     Remove {
         id: String,
@@ -166,6 +178,7 @@ pub struct ListArgs {
 pub enum ContainerStateArg {
     Created,
     Running,
+    Paused,
     Exited,
     Unknown,
 }
@@ -421,6 +434,12 @@ pub struct RunContainerCreateOptions {
 pub struct ContainerResourceArgs {
     #[arg(long = "resource")]
     pub resources: Vec<String>,
+    /// Storage option (Docker-compatible, supported: size=<size>, e.g. --storage-opt size=2GiB)
+    #[arg(long = "storage-opt", value_name = "OPT")]
+    pub storage_opts: Vec<String>,
+    /// Number of CPUs (Docker-compatible, e.g. --cpus 2; fractional values round up to vCPU count)
+    #[arg(long = "cpus", value_name = "NUMBER", allow_hyphen_values = true)]
+    pub cpus: Option<String>,
     #[arg(long)]
     pub cpu_period: Option<i64>,
     #[arg(long)]
@@ -487,6 +506,9 @@ pub struct ContainerSecurityArgs {
 pub struct RunArgs {
     #[arg(long)]
     pub name: Option<String>,
+    /// Caller-specified container instance ID
+    #[arg(long = "id", value_name = "ID")]
+    pub id: Option<String>,
     #[arg(long)]
     pub namespace: Option<String>,
     #[arg(short = 'd', long)]
@@ -510,6 +532,7 @@ pub struct RunArgs {
     #[command(flatten)]
     pub container_options: RunContainerCreateOptions,
     pub image: String,
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
 }
 
@@ -519,6 +542,12 @@ pub struct ContainerCreateArgs {
     pub image: String,
     /// Container name or ID
     pub container: String,
+    /// Runtime handler for local container creation
+    #[arg(long = "runtime", alias = "runtime-handler")]
+    pub runtime_handler: Option<String>,
+    /// Caller-specified container instance ID
+    #[arg(long = "id", value_name = "ID")]
+    pub id: Option<String>,
     /// Command to execute inside the container
     #[arg(last = true)]
     pub command: Vec<String>,

@@ -542,6 +542,34 @@ impl RuntimeServiceImpl {
                             .backend
                             .as_str()
                         {
+                            "cloud-hypervisor" => {
+                                let options =
+                                    crate::runtime::cloud_hypervisor_backend::CloudHypervisorBackendOptions::from_backend_options(
+                                        &runtime_config.backend_options,
+                                    )
+                                    .unwrap_or_else(|err| {
+                                        panic!(
+                                            "invalid cloud-hypervisor backend options for handler {}: {err}",
+                                            handler
+                                        )
+                                    });
+                                let backend =
+                                    crate::runtime::cloud_hypervisor_backend::CloudHypervisorBackend::new(
+                                        PathBuf::from(&runtime_config.runtime_path),
+                                        PathBuf::from(&runtime_config.runtime_root),
+                                        PathBuf::from(runtime_config.runtime_config_path.as_str()),
+                                        options,
+                                    )
+                                    .with_container_runtime(
+                                        config.image_root.clone(),
+                                        Some(config.root_dir.join("crius.db")),
+                                        resolved_shim_work_dir.clone(),
+                                        config.attach_socket_dir.clone(),
+                                    )
+                                    .with_snapshotter(runtime_config.snapshotter.clone());
+                                backend.initialize_network_manager();
+                                Arc::new(backend)
+                            }
                             "wasm-direct" => {
                                 unimplemented!()
                             }
@@ -1510,6 +1538,17 @@ impl NameReservationGuard {
 
     pub(super) fn disarm(&mut self) {
         self.active = false;
+    }
+}
+
+impl Drop for NameReservationGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut registry) = self.registry.lock() {
+            registry.release_by_id(&self.id);
+        }
     }
 }
 

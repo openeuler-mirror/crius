@@ -25,7 +25,9 @@ use crate::proto::runtime::v1::{
     UpdateContainerResourcesRequest, ContainerStats as ProtoContainerStats,
     ListContainerStatsRequest, ContainerStatsFilter,
 };
-use crate::proto::local::v1::CreateLocalContainerRequest;
+use crate::proto::local::v1::{
+    CreateLocalContainerRequest, PauseLocalContainerRequest, ResumeLocalContainerRequest,
+};
 use crate::crs::{
     CliContext, CrsClient,
     CommandResult,
@@ -113,6 +115,7 @@ pub(crate) fn container_state(state: ContainerStateArg) -> ContainerState {
     match state {
         ContainerStateArg::Created => ContainerState::ContainerCreated,
         ContainerStateArg::Running => ContainerState::ContainerRunning,
+        ContainerStateArg::Paused => ContainerState::ContainerPaused,
         ContainerStateArg::Exited => ContainerState::ContainerExited,
         ContainerStateArg::Unknown => ContainerState::ContainerUnknown,
     }
@@ -146,6 +149,7 @@ fn container_state_name(state: i32) -> &'static str {
     match ContainerState::try_from(state).ok() {
         Some(ContainerState::ContainerCreated) => "created",
         Some(ContainerState::ContainerRunning) => "running",
+        Some(ContainerState::ContainerPaused) => "paused",
         Some(ContainerState::ContainerExited) => "exited",
         Some(ContainerState::ContainerUnknown) => "unknown",
         None => "unknown",
@@ -290,15 +294,24 @@ pub(crate) async fn handle_create(
 ) -> Result<CommandResult, CliError> {
     let config = build_container_config(&args).map_err(CliError::invalid_input)?;
     let image = args.image.clone();
+    let runtime_handler = args
+        .runtime_handler
+        .clone()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let container_id = args.id.clone().unwrap_or_default().trim().to_string();
     let mut local = client.local()?;
     let response = client
         .with_rpc_timeout(async {
             local
                 .create_local_container(CreateLocalContainerRequest {
                     config: Some(config),
-                    runtime_handler: String::new(),
+                    runtime_handler,
                     cgroup_parent: String::new(),
                     sysctls: Vec::new(),
+                    hostname: String::new(),
+                    container_id,
                 })
                 .await
                 .map_err(|status| {
@@ -338,6 +351,12 @@ pub(crate) async fn handle(
         ContainerCommand::Create(args) => handle_create(ctx, client, *args).await,
         ContainerCommand::Start { id } => handle_start(ctx, client, id).await,
         ContainerCommand::Stop { id, timeout } => handle_stop(ctx, client, id, timeout).await,
+        ContainerCommand::Pause { id } => {
+            handle_pause_resume(ctx, client, id, true, "crs container pause").await
+        }
+        ContainerCommand::Resume { id } => {
+            handle_pause_resume(ctx, client, id, false, "crs container resume").await
+        }
         ContainerCommand::Remove { id } => handle_remove_with_command(ctx, client, id, "crs container remove").await,
         ContainerCommand::Exec(args) => exec::handle(ctx, client, args).await,
         ContainerCommand::Attach { id, stream } => handle_attach(ctx, client, id, stream).await,
@@ -637,6 +656,59 @@ pub(crate) async fn handle_stop(
                 "containerId": id,
                 "stopped": true,
                 "timeoutSeconds": timeout.unwrap_or_default(),
+            }),
+        },
+    )
+}
+
+pub(crate) async fn handle_pause_resume(
+    ctx: &CliContext,
+    client: &CrsClient,
+    id: String,
+    paused: bool,
+    command_name: &'static str,
+) -> Result<CommandResult, CliError> {
+    ensure_container_id(&id, command_name)?;
+    let mut local = client.local()?;
+    let request_id = id.clone();
+    client
+        .with_rpc_timeout(async {
+            if paused {
+                local
+                    .pause_local_container(PauseLocalContainerRequest {
+                        container_id: request_id.clone(),
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| {
+                        container_status_error(status, client, command_name, &request_id)
+                    })
+            } else {
+                local
+                    .resume_local_container(ResumeLocalContainerRequest {
+                        container_id: request_id.clone(),
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|status| {
+                        container_status_error(status, client, command_name, &request_id)
+                    })
+            }
+        })
+        .await?;
+
+    render_container_operation(
+        ctx,
+        client,
+        ContainerOperationRender {
+            kind: if paused { "ContainerPause" } else { "ContainerResume" },
+            container_id: id.clone(),
+            pod_id: String::new(),
+            image: String::new(),
+            action: if paused { "paused" } else { "resumed" },
+            summary: serde_json::json!({
+                "containerId": id,
+                "paused": paused,
             }),
         },
     )

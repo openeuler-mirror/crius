@@ -72,7 +72,9 @@ impl RuntimeServiceImpl {
         );
         let (started_at, finished_at, exit_code) = match runtime_state {
             x if x == ContainerState::ContainerCreated as i32 => (0, 0, 0),
-            x if x == ContainerState::ContainerRunning as i32 => (
+            x if x == ContainerState::ContainerRunning as i32
+                || x == ContainerState::ContainerPaused as i32 =>
+            (
                 container_state
                     .as_ref()
                     .and_then(|state| state.started_at)

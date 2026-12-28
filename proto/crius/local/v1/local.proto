@@ -6,13 +6,29 @@ import "k8s.io/cri-api/pkg/apis/runtime/v1/api.proto";
 
 service LocalService {
   rpc CreateLocalContainer(CreateLocalContainerRequest) returns (CreateLocalContainerResponse);
+  rpc PauseLocalContainer(PauseLocalContainerRequest) returns (PauseLocalContainerResponse);
+  rpc ResumeLocalContainer(ResumeLocalContainerRequest) returns (ResumeLocalContainerResponse);
 }
+
+message PauseLocalContainerRequest {
+  string container_id = 1;
+}
+
+message PauseLocalContainerResponse {}
+
+message ResumeLocalContainerRequest {
+  string container_id = 1;
+}
+
+message ResumeLocalContainerResponse {}
 
 message CreateLocalContainerRequest {
   runtime.v1.ContainerConfig config = 1;
   string runtime_handler = 2;
   string cgroup_parent = 3;
   repeated string sysctls = 4;
+  string hostname = 5;
+  string container_id = 6;
 }
 
 message CreateLocalContainerResponse {

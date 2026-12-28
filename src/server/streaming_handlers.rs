@@ -35,6 +35,7 @@ use crate::proto::runtime::v1::{
 };
 use crate::streaming::StreamingServer;
 use crate::runtime::ContainerStatus;
+use crate::runtime::backend::TaskController;
 use crate::service::event::{
     InternalEvent, InternalEventSeverity
 };
@@ -226,6 +227,12 @@ impl RuntimeServiceImpl {
     ) -> Result<Response<ExecResponse>, Status> {
         let mut req = request.into_inner();
         req.container_id = self.resolve_container_id(&req.container_id).await?;
+        let runtime_backend = self.runtime_for_container_request(&req.container_id).await?;
+        if runtime_backend.backend_name() == "cloud-hypervisor" {
+            return Err(Status::failed_precondition(
+                "streaming exec is not supported by cloud-hypervisor backend; use exec without -i/-t for sync exec",
+            ));
+        }
         let task_socket_path = self.task_socket_path(&req.container_id);
         if !task_socket_path.exists() {
             self.fail_if_shim_owned_socket_missing(
@@ -335,6 +342,40 @@ impl RuntimeServiceImpl {
             return Err(Status::invalid_argument("cmd must not be empty"));
         }
 
+        self.ensure_container_is_running_for_exec(&container_id, "exec_sync")
+            .await?;
+
+        let runtime = self.runtime_for_container_request(&container_id).await?;
+        if runtime.backend_name() == "cloud-hypervisor" {
+            let command = cmd.clone();
+            let timeout_secs = (timeout > 0).then_some(timeout as u32);
+            let container_id_clone = container_id.clone();
+            let output = tokio::task::spawn_blocking(move || {
+                runtime
+                    .task_controller()
+                    .exec_capture(&container_id_clone, &command, timeout_secs)
+            })
+            .await
+            .map_err(|err| {
+                Status::internal(format!(
+                    "Failed to join cloud-hypervisor exec_sync task: {err}"
+                ))
+            })?
+            .map_err(|err| {
+                let message = err.to_string();
+                if message.contains("timed out") {
+                    Status::deadline_exceeded(message)
+                } else {
+                    Status::internal(format!("cloud-hypervisor exec_sync failed: {message}"))
+                }
+            })?;
+            return Ok(Response::new(ExecSyncResponse {
+                stdout: output.stdout,
+                stderr: output.stderr,
+                exit_code: output.exit_code,
+            }));
+        }
+
         let task_socket_path = self.task_socket_path(&container_id);
         if !task_socket_path.exists() {
             self.fail_if_shim_owned_socket_missing(
@@ -348,10 +389,6 @@ impl RuntimeServiceImpl {
             .await?;
         }
 
-        self.ensure_container_is_running_for_exec(&container_id, "exec_sync")
-            .await?;
-
-        let runtime = self.runtime_for_container_request(&container_id).await?;
         let exec_cpu_affinity = self.effective_exec_cpu_affinity(&container_id).await;
         if task_socket_path.exists() {
             let request =

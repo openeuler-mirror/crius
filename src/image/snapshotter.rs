@@ -369,6 +369,48 @@ impl FilesystemSnapshotter {
         self.snapshot_root().join(image_id).join("rootfs")
     }
 
+    /// 按镜像缓存已解包的 rootfs 目录；后续容器可直接硬链接/克隆共享，避免重复解包。
+    pub fn ensure_cached_rootfs(&self, image_ref: &str) -> Result<PathBuf> {
+        let (metadata, record_dir) = self.resolve_image(image_ref)?;
+        let cached = self.cached_rootfs_dir(&metadata.id);
+        if cached.exists() {
+            return Ok(cached);
+        }
+        if let Some(parent) = cached.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_dir = cached
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(format!(
+                "rootfs.tmp-{}-{}",
+                std::process::id(),
+                nanos
+            ));
+        self.materialize_layers(&metadata, &record_dir, &temp_dir)?;
+        match std::fs::rename(&temp_dir, &cached) {
+            Ok(()) => Ok(cached),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                if cached.exists() {
+                    Ok(cached)
+                } else {
+                    Err(err).with_context(|| {
+                        format!(
+                            "failed to publish cached rootfs {}",
+                            cached.display()
+                        )
+                    })
+                }
+            }
+        }
+    }
+
     fn resolve_image(&self, image_ref: &str) -> Result<(ImageMeta, PathBuf)> {
         let requested_ref = image_ref.trim();
         let result = self.metadata_store

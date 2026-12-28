@@ -26,6 +26,7 @@ use crate::crs::{
         StreamOptions,
     },
     builders::{build_container_config, parse_local_sysctls},
+    parsers::parse_port_mapping,
     client::CrsClient,
     commands::status::render_and_print,
     context::CliContext,
@@ -37,12 +38,16 @@ use crate::proto::diagnostics::v1::ContainerLogRequest;
 use crate::proto::local::v1::CreateLocalContainerRequest;
 use crate::proto::runtime::v1::{
     AttachRequest, ContainerState, ContainerStatusRequest, CreateContainerRequest, ImageSpec,
-    ImageStatusRequest, PodSandboxConfig, PodSandboxStatusRequest, PullImageRequest,
-    RemoveContainerRequest, StartContainerRequest, StopContainerRequest,
+    ImageStatusRequest, PodSandboxConfig, PodSandboxStatusRequest, PortMapping, Protocol,
+    PullImageRequest, RemoveContainerRequest, StartContainerRequest, StopContainerRequest,
 };
 use crate::defaults::{
+    CRS_HOST_NETWORK_ANNOTATION,
+    CRS_PORT_MAPPINGS_ANNOTATION,
     CRS_RUN_ANNOTATION,
     CRS_RUN_ANNOTATION_VALUE,
+    CRS_RUN_RM_ANNOTATION,
+    CRS_RUN_RM_ANNOTATION_VALUE,
     STOPPED_STREAMING_STATUS_WAIT,
     STOPPED_STREAMING_STATUS_POLL,
 };
@@ -52,6 +57,7 @@ use crate::defaults::{
 struct RunPlan {
     image: String,
     name: Option<String>,
+    id: Option<String>,
     command: Vec<String>,
     pull: PullPolicyArg,
     detach: bool,
@@ -62,6 +68,9 @@ struct RunPlan {
     runtime_handler: Option<String>,
     cgroup_parent: Option<String>,
     sysctls: Vec<String>,
+    hostname: Option<String>,
+    port_mappings: Vec<PortMapping>,
+    host_network: bool,
     container_options: ContainerCreateOptions,
 }
 
@@ -132,12 +141,17 @@ pub(crate) async fn handle(
     ensure_image(client, &plan).await?;
     let (container_id, pod_id) = create_run_container(client, &plan).await?;
     let outcome = if plan.detach {
-        if let Err(error) = start_container(client, &container_id).await {
+    if let Err(error) = start_container(client, &container_id).await {
+        if plan.rm {
+            let warnings = cleanup_run_resources(client, &container_id).await;
+            emit_cleanup_warnings(ctx, &warnings);
+        } else {
             emit_leftover_warnings(&leftover_warnings(Some(&container_id)));
-            return Err(error);
         }
-        render_detached(ctx, client, &plan, pod_id.as_deref(), &container_id)
-    } else if plan.exec_mode == ExecModeArg::Attach {
+        return Err(error);
+    }
+    render_detached(ctx, client, &plan, pod_id.as_deref(), &container_id)
+} else if plan.exec_mode == ExecModeArg::Attach {
         match run_foreground_attach(ctx, client, &plan, &container_id).await {
             Ok(result) => Ok(result),
             Err(error) => {
@@ -146,7 +160,12 @@ pub(crate) async fn handle(
         }
     } else {
         if let Err(error) = start_container(client, &container_id).await {
-            emit_leftover_warnings(&leftover_warnings(Some(&container_id)));
+            if plan.rm {
+                let warnings = cleanup_run_resources(client, &container_id).await;
+                emit_cleanup_warnings(ctx, &warnings);
+            } else {
+                emit_leftover_warnings(&leftover_warnings(Some(&container_id)));
+            }
             return Err(error);
         }
         match run_exec_sync(ctx, client, &plan, &container_id).await {
@@ -174,16 +193,41 @@ impl RunPlan {
         let pod = match args.pod {
             Some(pod) if pod.trim().is_empty() => {
                 return Err(
-                    CliError::invalid_input("pod id must not be empty").with_command("crs run")
+                    CliError::invalid_input("pod id must not be empty").with_command("crs run"),
                 );
             }
             Some(pod) => Some(pod),
+            None => None,
+        };
+        if args.detach && args.rm {
+            return Err(CliError::invalid_input(
+                "`--rm` cannot be combined with `--detach` yet; run in foreground or remove the detached container manually",
+            )
+            .with_command("crs run"));
+        }
+        let port_mappings = args
+            .pod_options
+            .publish
+            .iter()
+            .map(|value| {
+                parse_port_mapping(value).map_err(|error| {
+                    CliError::invalid_input(error).with_command("crs run")
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let requested_id = match args.id {
+            Some(id) if id.trim().is_empty() => {
+                return Err(CliError::invalid_input("container id must not be empty")
+                    .with_command("crs run"));
+            }
+            Some(id) => Some(id.trim().to_string()),
             None => None,
         };
 
         Ok(Self {
             image: args.image,
             name: args.name,
+            id: requested_id,
             command: args.command,
             pull: args.pull,
             detach: args.detach,
@@ -201,6 +245,9 @@ impl RunPlan {
             runtime_handler: args.pod_options.runtime_handler,
             cgroup_parent: args.pod_options.cgroup_parent,
             sysctls: args.pod_options.sysctls,
+            hostname: args.pod_options.hostname,
+            port_mappings,
+            host_network: args.pod_options.host_network,
             container_options: run_container_options(
                 args.container_options,
                 args.stdin,
@@ -365,10 +412,52 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
     let args = ContainerCreateArgs {
         image: plan.image.clone(),
         container: plan.name.clone().unwrap_or_default(),
+        runtime_handler: None,
+        id: plan.id.clone(),
         command: plan.command.clone(),
         options: plan.container_options.clone(),
     };
-    let config = build_container_config(&args).map_err(CliError::invalid_input)?;
+    let mut config = build_container_config(&args).map_err(CliError::invalid_input)?;
+    if plan.rm {
+        config.annotations.insert(
+            CRS_RUN_RM_ANNOTATION.to_string(),
+            CRS_RUN_RM_ANNOTATION_VALUE.to_string(),
+        );
+    }
+    if plan.host_network {
+        config.annotations.insert(
+            CRS_HOST_NETWORK_ANNOTATION.to_string(),
+            "true".to_string(),
+        );
+    }
+    if !plan.port_mappings.is_empty() {
+        let mappings: Vec<serde_json::Value> = plan
+            .port_mappings
+            .iter()
+            .map(|mapping| {
+                let protocol = if mapping.protocol == Protocol::Udp as i32 {
+                    "udp"
+                } else if mapping.protocol == Protocol::Sctp as i32 {
+                    "sctp"
+                } else {
+                    "tcp"
+                };
+                serde_json::json!({
+                    "host_ip": mapping.host_ip,
+                    "host_port": mapping.host_port,
+                    "container_port": mapping.container_port,
+                    "protocol": protocol,
+                })
+            })
+            .collect();
+        let encoded = serde_json::to_string(&mappings).map_err(|error| {
+            CliError::internal(format!("failed to encode port mappings: {error}"))
+        })?;
+        config.annotations.insert(
+            CRS_PORT_MAPPINGS_ANNOTATION.to_string(),
+            encoded,
+        );
+    }
     let sysctls = parse_local_sysctls(&plan.sysctls).map_err(CliError::invalid_input)?;
     let mut local = client.local()?;
     let response = client
@@ -379,6 +468,8 @@ async fn create_local_container(client: &CrsClient, plan: &RunPlan) -> Result<St
                     runtime_handler: plan.runtime_handler.clone().unwrap_or_default(),
                     cgroup_parent: plan.cgroup_parent.clone().unwrap_or_default(),
                     sysctls,
+                    hostname: plan.hostname.clone().unwrap_or_default(),
+                    container_id: plan.id.clone().unwrap_or_default(),
                 })
                 .await
                 .map_err(|status| {
@@ -402,6 +493,8 @@ async fn create_container(
     let args = ContainerCreateArgs {
         image: plan.image.clone(),
         container: plan.name.clone().unwrap_or_default(),
+        runtime_handler: None,
+        id: None,
         command: plan.command.clone(),
         options: plan.container_options.clone(),
     };
@@ -410,6 +503,12 @@ async fn create_container(
         CRS_RUN_ANNOTATION.to_string(),
         CRS_RUN_ANNOTATION_VALUE.to_string(),
     );
+    if plan.rm {
+        config.annotations.insert(
+            CRS_RUN_RM_ANNOTATION.to_string(),
+            CRS_RUN_RM_ANNOTATION_VALUE.to_string(),
+        );
+    }
     let mut runtime = client.runtime()?;
     let response = client
         .with_rpc_timeout(async {
@@ -485,9 +584,13 @@ async fn run_foreground_attach(
         return Err(error);
     }
 
-    attach_task
+    let attach_outcome = attach_task
         .await
-        .map_err(|source| CliError::internal(format!("attach stream task failed: {source}")))?
+        .map_err(|source| CliError::internal(format!("attach stream task failed: {source}")))??;
+    if let Some(status) = wait_for_exited_status(client, container_id).await? {
+        return Ok(CommandResult::container_exit(status.exit_code));
+    }
+    Ok(attach_outcome)
 }
 
 async fn run_exec_sync(

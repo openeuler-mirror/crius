@@ -116,6 +116,25 @@ struct ContainerCreateInput {
     config: crate::proto::runtime::v1::ContainerConfig,
     sandbox_config: Option<PodSandboxConfig>,
     owner: ContainerOwner,
+    requested_id: Option<String>,
+}
+
+fn validate_requested_container_id(id: &str) -> Result<(), Status> {
+    if id.is_empty() || id.len() > 63 {
+        return Err(Status::invalid_argument(
+            "container id must be 1-63 characters long",
+        ));
+    }
+    let mut chars = id.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(Status::invalid_argument(format!(
+            "invalid container id {id:?}: must start with alphanumeric and contain only alphanumeric, '-', '_' or '.'"
+        )));
+    }
+    Ok(())
 }
 
 impl RuntimeServiceImpl {
@@ -125,12 +144,15 @@ impl RuntimeServiceImpl {
     ) -> Result<Response<crate::proto::local::v1::CreateLocalContainerResponse>, Status> {
         log::info!("CreateLocalContainer called");
         let req = request.into_inner();
+        let requested_hostname = req.hostname.trim().to_string();
+        let requested_container_id = req.container_id.trim().to_string();
         let config = req
             .config
             .ok_or_else(|| Status::invalid_argument("Container config not specified"))?;
         let runtime_handler = (!req.runtime_handler.trim().is_empty())
             .then(|| req.runtime_handler.trim().to_string());
         let mut sandbox_config = crate::proto::runtime::v1::PodSandboxConfig::default();
+        sandbox_config.hostname = requested_hostname;
         sandbox_config.linux = Some(crate::proto::runtime::v1::LinuxPodSandboxConfig {
             cgroup_parent: req.cgroup_parent,
             sysctls: req
@@ -155,6 +177,8 @@ impl RuntimeServiceImpl {
                 config,
                 sandbox_config: Some(sandbox_config),
                 owner: ContainerOwner::Local { runtime_handler },
+                requested_id: (!requested_container_id.is_empty())
+                    .then_some(requested_container_id),
             })
             .await?;
         Ok(Response::new(
@@ -162,6 +186,68 @@ impl RuntimeServiceImpl {
                 container_id: response.into_inner().container_id,
             },
         ))
+    }
+
+    pub(crate) async fn pause_local_container_impl(
+        &self,
+        request: Request<crate::proto::local::v1::PauseLocalContainerRequest>,
+    ) -> Result<Response<crate::proto::local::v1::PauseLocalContainerResponse>, Status> {
+        self.set_local_container_paused(&request.into_inner().container_id, true)
+            .await?;
+        Ok(Response::new(
+            crate::proto::local::v1::PauseLocalContainerResponse {},
+        ))
+    }
+
+    pub(crate) async fn resume_local_container_impl(
+        &self,
+        request: Request<crate::proto::local::v1::ResumeLocalContainerRequest>,
+    ) -> Result<Response<crate::proto::local::v1::ResumeLocalContainerResponse>, Status> {
+        self.set_local_container_paused(&request.into_inner().container_id, false)
+            .await?;
+        Ok(Response::new(
+            crate::proto::local::v1::ResumeLocalContainerResponse {},
+        ))
+    }
+
+    async fn set_local_container_paused(
+        &self,
+        requested_id: &str,
+        paused: bool,
+    ) -> Result<(), Status> {
+        let Some(container_id) = self.resolve_container_id_if_exists(requested_id).await? else {
+            return Err(Status::not_found("Container not found"));
+        };
+        self.ensure_container_loaded(&container_id).await?;
+        {
+            let containers = self.containers.lock().await;
+            if !containers.contains_key(&container_id) {
+                return Err(Status::not_found("Container not found"));
+            }
+        }
+        let runtime = self.runtime_for_container_request(&container_id).await?;
+        let cid = container_id.clone();
+        let action = if paused { "pause" } else { "resume" };
+        tokio::task::spawn_blocking(move || {
+            if paused {
+                runtime.task_controller().pause_container(&cid)
+            } else {
+                runtime.task_controller().resume_container(&cid)
+            }
+        })
+        .await
+        .map_err(|err| Status::internal(format!("Failed to spawn blocking task: {err}")))?
+        .map_err(|err| Status::internal(format!("Failed to {action} container: {err}")))?;
+        let new_state = if paused {
+            ContainerState::ContainerPaused as i32
+        } else {
+            ContainerState::ContainerRunning as i32
+        };
+        let mut containers = self.containers.lock().await;
+        if let Some(container) = containers.get_mut(&container_id) {
+            container.state = new_state;
+        }
+        Ok(())
     }
 
     pub(super) async fn create_container_impl(
@@ -178,6 +264,7 @@ impl RuntimeServiceImpl {
             config,
             sandbox_config: req.sandbox_config,
             owner: ContainerOwner::Pod { pod_sandbox_id },
+            requested_id: None,
         })
         .await
     }
@@ -191,6 +278,7 @@ impl RuntimeServiceImpl {
             mut config,
             sandbox_config,
             owner,
+            requested_id,
         } = input;
         let pod_sandbox_id = owner.pod_sandbox_id().to_string();
         let mut container_metadata = config
@@ -222,8 +310,39 @@ impl RuntimeServiceImpl {
             }
         };
 
-        // 生成容器ID和日志路径
-        let container_id = uuid::Uuid::new_v4().to_simple().to_string();
+        // 生成/校验容器ID和日志路径
+        let container_id = match requested_id {
+            Some(raw_id) => {
+                let id = raw_id.trim().to_string();
+                validate_requested_container_id(&id)?;
+                {
+                    let containers = self.containers.lock().await;
+                    if containers.contains_key(&id)
+                        || containers.values().any(|container| {
+                            container.id == id
+                                || container
+                                    .metadata
+                                    .as_ref()
+                                    .is_some_and(|metadata| metadata.name == id)
+                        })
+                    {
+                        return Err(Status::already_exists(format!(
+                            "container id or name already exists: {id}"
+                        )));
+                    }
+                }
+                if let Some(existing_id) = self
+                    .resolve_persisted_container_id_if_exists(&id)
+                    .await?
+                {
+                    return Err(Status::already_exists(format!(
+                        "container id or name already exists: {existing_id}"
+                    )));
+                }
+                id
+            }
+            None => uuid::Uuid::new_v4().to_simple().to_string(),
+        };
         if config.log_path.trim().is_empty()
             && Self::should_assign_default_log_path(&owner, &config)
         {
@@ -420,7 +539,16 @@ impl RuntimeServiceImpl {
             namespace_options.as_ref().map(|options| options.network),
             Some(mode) if mode == NamespaceMode::Node as i32
         );
-        let local_network = if matches!(owner, ContainerOwner::Local { .. }) && !host_network {
+        let uses_microvm_network = self
+            .config
+            .runtime_configs
+            .get(runtime_handler)
+            .map(|runtime_config| runtime_config.backend == "cloud-hypervisor")
+            .unwrap_or(false);
+        let local_network = if matches!(owner, ContainerOwner::Local { .. })
+            && !host_network
+            && !uses_microvm_network
+        {
             Some(
                 self.setup_local_container_network(
                     &container_id,
@@ -554,6 +682,16 @@ impl RuntimeServiceImpl {
             pod_state: pod_state.as_ref(),
             default_runtime: &self.config.runtime,
         });
+        if !runtime_handler.trim().is_empty() {
+            stored_annotations.insert(
+                CRIO_RUNTIME_HANDLER_ANNOTATION.to_string(),
+                runtime_handler.to_string(),
+            );
+            stored_annotations.insert(
+                CONTAINERD_RUNTIME_HANDLER_ANNOTATION.to_string(),
+                runtime_handler.to_string(),
+            );
+        }
 
         // 挂载信息转换
         let mut runtime_mounts =
@@ -691,7 +829,14 @@ impl RuntimeServiceImpl {
             run_as_group,
             supplemental_groups,
             hostname: if matches!(owner, ContainerOwner::Local { .. }) {
-                Some(Self::default_local_container_hostname(&container_id))
+                Some(
+                    sandbox_config
+                        .as_ref()
+                        .map(|sandbox| sandbox.hostname.trim())
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| Self::default_local_container_hostname(&container_id)),
+                )
             } else {
                 None
             },
@@ -903,6 +1048,14 @@ impl RuntimeServiceImpl {
                     })
                 })
                 .await;
+            if let Err(status) = write_bundle_result {
+                self.cleanup_local_container_network_from_state(
+                    &container_id,
+                    Some(&container_state),
+                )
+                .await;
+                return Err(status);
+            }
             
             let prepared_rootfs =
                 prepared_rootfs.expect("prepared rootfs exists when OCI context is used");
@@ -925,6 +1078,14 @@ impl RuntimeServiceImpl {
                     })
                 })
                 .await;
+            if let Err(status) = create_task_result {
+                self.cleanup_local_container_network_from_state(
+                    &container_id,
+                    Some(&container_state),
+                )
+                .await;
+                return Err(status);
+            }
         } else {
             let runtime = self.runtime.clone();
             let requested_container_id = container_id.clone();
@@ -943,6 +1104,14 @@ impl RuntimeServiceImpl {
                     })
                 })
                 .await;
+            if let Err(status) = create_result {
+                self.cleanup_local_container_network_from_state(
+                    &container_id,
+                    Some(&container_state),
+                )
+                .await;
+                return Err(status);
+            }
         }
 
         let created_id = container_id.clone();
@@ -1056,7 +1225,11 @@ impl RuntimeServiceImpl {
         request: Request<StartContainerRequest>,
     ) -> Result<Response<StartContainerResponse>, Status> {
         let req = request.into_inner();
-        let container_id = req.container_id;
+        let container_id = match self.resolve_container_id_if_exists(&req.container_id).await? {
+            Some(container_id) => container_id,
+            None => return Err(Status::not_found("Container not found")),
+        };
+        self.ensure_container_loaded(&container_id).await?;
 
         log::info!("Starting container {}", container_id);
 
@@ -1935,6 +2108,7 @@ impl RuntimeServiceImpl {
             container.state = match &final_runtime_status {
                 ContainerStatus::Created => ContainerState::ContainerCreated as i32,
                 ContainerStatus::Running => ContainerState::ContainerRunning as i32,
+                ContainerStatus::Paused => ContainerState::ContainerPaused as i32,
                 ContainerStatus::Stopped(_) => ContainerState::ContainerExited as i32,
                 ContainerStatus::Unknown => ContainerState::ContainerUnknown as i32,
             };
@@ -1944,7 +2118,7 @@ impl RuntimeServiceImpl {
             ) {
                 match &final_runtime_status {
                     ContainerStatus::Created => {}
-                    ContainerStatus::Running => {
+                    ContainerStatus::Running | ContainerStatus::Paused => {
                         state.finished_at = None;
                         state.exit_code = None;
                     }
@@ -1982,6 +2156,7 @@ impl RuntimeServiceImpl {
         let persistence_status = match &final_runtime_status {
             ContainerStatus::Created => crate::runtime::ContainerStatus::Created,
             ContainerStatus::Running => crate::runtime::ContainerStatus::Running,
+            ContainerStatus::Paused => crate::runtime::ContainerStatus::Running,
             ContainerStatus::Stopped(_) => {
                 crate::runtime::ContainerStatus::Stopped(resolved_exit_code.unwrap_or(-1))
             }
