@@ -44,6 +44,10 @@ use super::{
 const DEFAULT_CMDLINE: &str = "console=hvc0";
 const BASE_INITRAMFS_CMDLINE: &str =
     "console=ttyS0 rdinit=/crius-init panic=1 loglevel=3";
+const BASE_BOOTSTRAP_CMDLINE: &str =
+    "console=ttyS0 rdinit=/crius-bootstrap panic=1 loglevel=3";
+const GUEST_BOOTSTRAP_PORT: u32 = 1025;
+const GUEST_BOOTSTRAP_WAIT: Duration = Duration::from_secs(15);
 const BASE_DISK_CMDLINE: &str =
     "console=ttyS0 root=/dev/vda rw rootfstype=ext4 rootflags=sync init=/crius-init panic=1 loglevel=3";
 const DEFAULT_VCPUS: u8 = 1;
@@ -194,6 +198,7 @@ if __name__ == "__main__":
 pub struct CloudHypervisorBackendOptions {
     pub kernel: PathBuf,
     pub initramfs: Option<PathBuf>,
+    pub base_initramfs: Option<PathBuf>,
     pub cmdline: String,
     pub disk: Option<String>,
     pub default_vcpus: u8,
@@ -208,6 +213,7 @@ impl Default for CloudHypervisorBackendOptions {
         Self {
             kernel: PathBuf::new(),
             initramfs: None,
+            base_initramfs: None,
             cmdline: DEFAULT_CMDLINE.to_string(),
             disk: None,
             default_vcpus: DEFAULT_VCPUS,
@@ -229,6 +235,12 @@ impl CloudHypervisorBackendOptions {
                 }
                 "initramfs" => {
                     resolved.initramfs = Some(PathBuf::from(non_empty_option("initramfs", value)?));
+                }
+                "base_initramfs" => {
+                    resolved.base_initramfs = Some(PathBuf::from(non_empty_option(
+                        "base_initramfs",
+                        value,
+                    )?));
                 }
                 "cmdline" => {
                     resolved.cmdline = value.trim().to_string();
@@ -331,6 +343,8 @@ struct CloudHypervisorTaskState {
     cpu_period: Option<i64>,
     #[serde(default)]
     cpu_cgroup_path: Option<PathBuf>,
+    #[serde(default)]
+    bootstrap_payload: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -732,9 +746,11 @@ impl CloudHypervisorBackend {
         }
     }
 
-    fn kernel_cmdline(&self, disk_backed: bool) -> String {
+    fn kernel_cmdline(&self, disk_backed: bool, bootstrap: bool) -> String {
         let mut cmdline = if disk_backed {
             BASE_DISK_CMDLINE.to_string()
+        } else if bootstrap {
+            BASE_BOOTSTRAP_CMDLINE.to_string()
         } else {
             BASE_INITRAMFS_CMDLINE.to_string()
         };
@@ -790,7 +806,7 @@ impl CloudHypervisorBackend {
         }
         command
             .arg("--cmdline")
-            .arg(self.kernel_cmdline(disk_backed))
+            .arg(self.kernel_cmdline(disk_backed, state.bootstrap_payload.is_some()))
             .arg("--cpus")
             .arg(format!("boot={vcpus}"))
             .arg("--memory")
@@ -1081,6 +1097,46 @@ impl CloudHypervisorBackend {
         });
     }
 
+    fn spawn_bootstrap_sender(&self, state: &CloudHypervisorTaskState) {
+        let Some(payload_path) = state.bootstrap_payload.clone() else {
+            return;
+        };
+        let socket_path = state.state_dir.join("vsock.sock");
+        let container_id = state.id.clone();
+        std::thread::spawn(move || {
+            let payload = match fs::read(&payload_path) {
+                Ok(payload) => payload,
+                Err(err) => {
+                    log::warn!(
+                        "failed to read microvm bootstrap payload {} for {}: {}",
+                        payload_path.display(),
+                        container_id,
+                        err
+                    );
+                    return;
+                }
+            };
+            match connect_guest_vsock(&socket_path, GUEST_BOOTSTRAP_PORT, GUEST_BOOTSTRAP_WAIT) {
+                Ok(mut stream) => {
+                    if let Err(err) = stream.write_all(&payload).and_then(|_| stream.flush()) {
+                        log::warn!(
+                            "failed to send microvm bootstrap payload for {}: {}",
+                            container_id,
+                            err
+                        );
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        "failed to connect microvm bootstrap vsock for {}: {}",
+                        container_id,
+                        err
+                    );
+                }
+            }
+        });
+    }
+
     fn create_placeholder_socket_file(path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -1181,24 +1237,6 @@ impl TaskController for CloudHypervisorBackend {
             armed: true,
         };
 
-        super::prepare_microvm_rootfs(
-            &self.image_storage_root,
-            self.state_db_path.as_deref(),
-            &config.image,
-            &config.rootfs,
-            container_id,
-            &self.rootfs_snapshotter,
-        )?;
-        let prepared_mounts = prepare_microvm_mounts(&config.rootfs, &config.mounts)?;
-        let network = self.network.prepare(container_id, &config.annotations)?;
-        create_cleanup.network_manager = Some(self.network.clone());
-        create_cleanup.network_container_id = Some(container_id.to_string());
-        self.network
-            .write_guest_config(&config.rootfs, network.as_ref())?;
-        write_mount_script(&config.rootfs, &prepared_mounts)?;
-        write_guest_power_commands(&config.rootfs)?;
-        write_init_script(&config.rootfs, config)?;
-
         let has_run_rm = config.annotations.iter().any(|(key, value)| {
             key.as_str() == crate::defaults::CRS_RUN_RM_ANNOTATION
                 && value.trim().eq_ignore_ascii_case("true")
@@ -1206,12 +1244,119 @@ impl TaskController for CloudHypervisorBackend {
         let disk_size_override = requested_rootfs_disk_size(config)?;
         let use_fast_initramfs =
             has_run_rm && disk_size_override.is_none() && self.options.initramfs.is_none();
+        let configured_base_initramfs = self.options.base_initramfs.clone();
+        let use_configured_base_initramfs =
+            use_fast_initramfs && configured_base_initramfs.is_some();
+        let use_cached_fast_initramfs = use_fast_initramfs
+            && !use_configured_base_initramfs
+            && self.rootfs_snapshotter.trim() == "internal-cached-rootfs";
+        let mut bootstrap_payload = None;
+        let cached_fast_rootfs = if use_configured_base_initramfs {
+            let base = configured_base_initramfs.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("configured microvm base initramfs is missing")
+            })?;
+            if !base.is_file() {
+                bail!(
+                    "configured microvm base initramfs {} does not exist",
+                    base.display()
+                );
+            }
+            fs::create_dir_all(&config.rootfs).with_context(|| {
+                format!(
+                    "failed to create microvm rootfs directory {}",
+                    config.rootfs.display()
+                )
+            })?;
+            None
+        } else if use_cached_fast_initramfs {
+            let cached_rootfs = super::ensure_microvm_cached_rootfs(
+                &self.image_storage_root,
+                self.state_db_path.as_deref(),
+                &config.image,
+                &self.rootfs_snapshotter,
+            )?;
+            fs::create_dir_all(&config.rootfs).with_context(|| {
+                format!(
+                    "failed to create microvm rootfs directory {}",
+                    config.rootfs.display()
+                )
+            })?;
+            Some(cached_rootfs)
+        } else {
+            super::prepare_microvm_rootfs(
+                &self.image_storage_root,
+                self.state_db_path.as_deref(),
+                &config.image,
+                &config.rootfs,
+                container_id,
+                &self.rootfs_snapshotter,
+            )?;
+            None
+        };
+        let prepared_mounts = prepare_microvm_mounts(&config.rootfs, &config.mounts)?;
+        let network = self.network.prepare(container_id, &config.annotations)?;
+        create_cleanup.network_manager = Some(self.network.clone());
+        create_cleanup.network_container_id = Some(container_id.to_string());
+        if !use_configured_base_initramfs && cached_fast_rootfs.is_none() {
+            self.network
+                .write_guest_config(&config.rootfs, network.as_ref())?;
+            write_mount_script(&config.rootfs, &prepared_mounts)?;
+            write_guest_power_commands(&config.rootfs)?;
+            write_init_script(&config.rootfs, &config.rootfs, config)?;
+        }
+
         let disk_size_bytes = disk_size_override.unwrap_or_else(|| {
             self.options
                 .default_disk_mb
                 .saturating_mul(1024 * 1024)
         });
-        let (rootfs_image, initramfs) = if use_fast_initramfs {
+        let (rootfs_image, initramfs) = if use_configured_base_initramfs {
+            let base_initramfs = configured_base_initramfs
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("configured microvm base initramfs is missing"))?
+                .clone();
+            let runtime_config = build_bootstrap_config_json(
+                config,
+                normalized_host.as_deref(),
+                network.as_ref(),
+                &prepared_mounts,
+            )?;
+            let payload_path = state_dir.join("runtime-files.bin");
+            write_bootstrap_config_payload(&runtime_config, &payload_path)?;
+            bootstrap_payload = Some(payload_path);
+            log::info!(
+                "Using configured microvm base initramfs for container {} ({})",
+                container_id,
+                base_initramfs.display()
+            );
+            (None, base_initramfs)
+        } else if let Some(cached_rootfs) = cached_fast_rootfs.as_ref() {
+            if !cached_rootfs.join("bin/sh").exists()
+                && !cached_rootfs.join("usr/bin/sh").exists()
+            {
+                bail!(
+                    "microvm container rootfs has no /bin/sh; image {} is not supported by the simple cloud-hypervisor backend",
+                    config.image
+                );
+            }
+            let base_initramfs = ensure_microvm_bootstrap_base_initramfs(cached_rootfs)?;
+            let runtime_config = build_bootstrap_config_json(
+                config,
+                normalized_host.as_deref(),
+                network.as_ref(),
+                &prepared_mounts,
+            )?;
+            let payload_path = state_dir.join("runtime-files.bin");
+            write_bootstrap_config_payload(&runtime_config, &payload_path)?;
+            bootstrap_payload = Some(payload_path);
+            log::info!(
+                "Prepared cached microvm initramfs for container {} from image {} ({})",
+                container_id,
+                config.image,
+                base_initramfs.display()
+            );
+            (None, base_initramfs)
+        } else if use_fast_initramfs {
             let initramfs = state_dir.join("rootfs.cpio");
             build_initramfs_archive(&config.rootfs, &initramfs)?;
             (None, initramfs)
@@ -1276,6 +1421,7 @@ impl TaskController for CloudHypervisorBackend {
             cpu_quota: resolved_vm_resources.cpu_quota,
             cpu_period: resolved_vm_resources.cpu_period,
             cpu_cgroup_path: None,
+            bootstrap_payload,
         };
         self.write_state(&state)?;
         create_cleanup.armed = false;
@@ -1361,6 +1507,7 @@ impl TaskController for CloudHypervisorBackend {
             return Err(err);
         }
         drop(tasks);
+        self.spawn_bootstrap_sender(&state);
 
         std::thread::sleep(STARTUP_GRACE_PERIOD);
         let mut tasks = self.lock_tasks()?;
@@ -1889,8 +2036,12 @@ impl RuntimeBackend for CloudHypervisorBackend {
     }
 }
 
-fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> {
-    if !rootfs_dir.join("bin/sh").exists() && !rootfs_dir.join("usr/bin/sh").exists() {
+fn write_init_script(
+    script_rootfs: &Path,
+    image_rootfs: &Path,
+    config: &ContainerConfig,
+) -> Result<()> {
+    if !image_rootfs.join("bin/sh").exists() && !image_rootfs.join("usr/bin/sh").exists() {
         bail!(
             "microvm container rootfs has no /bin/sh; image {} is not supported by the simple cloud-hypervisor backend",
             config.image
@@ -1902,15 +2053,15 @@ fn write_init_script(rootfs_dir: &Path, config: &ContainerConfig) -> Result<()> 
         argv.push("/bin/sh".to_string());
     }
     let hostname = normalized_hostname(config.hostname.as_deref());
-    write_hostname_file(rootfs_dir, hostname.as_deref())?;
-    write_guest_agent_script(rootfs_dir)?;
+    write_hostname_file(script_rootfs, hostname.as_deref())?;
+    write_guest_agent_script(script_rootfs)?;
     let script = render_init_script(
         &argv,
         &config.env,
         config.working_dir.as_deref(),
         hostname.as_deref(),
     );
-    let init_path = rootfs_dir.join("crius-init");
+    let init_path = script_rootfs.join("crius-init");
     let _ = fs::remove_file(&init_path);
     fs::write(&init_path, script).with_context(|| {
         format!("failed to write microvm init script {}", init_path.display())
@@ -2273,11 +2424,582 @@ fn detect_physical_gpu_pci_devices() -> Vec<String> {
     gpus
 }
 
+const GUEST_BOOTSTRAP_WRAPPER: &str = r#"#!/bin/sh
+exec /usr/bin/python3 /crius-bootstrap.py
+"#;
+
+const GUEST_BOOTSTRAP_SCRIPT: &str = r##"#!/usr/bin/env python3
+import os
+import socket
+import struct
+import sys
+import time
+import traceback
+
+PORT = 1025
+
+
+def recv_exact(conn, count):
+    chunks = []
+    remaining = count
+    while remaining > 0:
+        data = conn.recv(remaining)
+        if not data:
+            raise EOFError("unexpected EOF")
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+
+def log(message):
+    try:
+        with open("/dev/kmsg", "w") as f:
+            f.write("<2>%s\n" % message)
+    except Exception:
+        pass
+
+
+def main():
+    sock = None
+    for _ in range(400):
+        candidate = None
+        try:
+            candidate = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            candidate.bind((socket.VMADDR_CID_ANY, PORT))
+            candidate.listen(4)
+            sock = candidate
+            break
+        except OSError:
+            if candidate is not None:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+            time.sleep(0.025)
+    if sock is None:
+        log("CRIUS_OUT:microvm bootstrap failed to bind vsock port")
+        log("CRIUS_EXIT:127")
+        return 1
+    sock.settimeout(15.0)
+    conn = None
+    try:
+        conn, _ = sock.accept()
+        conn.settimeout(15.0)
+        count = struct.unpack(">I", recv_exact(conn, 4))[0]
+        for _ in range(count):
+            path_len = struct.unpack(">I", recv_exact(conn, 4))[0]
+            rel = recv_exact(conn, path_len).decode("utf-8")
+            mode = struct.unpack(">I", recv_exact(conn, 4))[0]
+            data_len = struct.unpack(">I", recv_exact(conn, 4))[0]
+            data = recv_exact(conn, data_len) if data_len else b""
+            rel = rel.lstrip("/")
+            parts = rel.split("/")
+            if not rel or any(part in ("", ".", "..") for part in parts):
+                raise ValueError("invalid bootstrap path: %s" % rel)
+            target = os.path.join("/", rel)
+            parent = os.path.dirname(target)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(target, "wb") as f:
+                f.write(data)
+            try:
+                os.chmod(target, mode & 0o777)
+            except Exception:
+                pass
+        conn.close()
+        conn = None
+        sock.close()
+        sock = None
+    except Exception as exc:
+        detail = traceback.format_exc().replace("\n", " | ")
+        try:
+            st = os.statvfs("/")
+            log(
+                "CRIUS_OUT:microvm bootstrap failed: %s | %s | statvfs bsize=%d blocks=%d bfree=%d bavail=%d files=%d ffree=%d"
+                % (
+                    exc,
+                    detail,
+                    st.f_bsize,
+                    st.f_blocks,
+                    st.f_bfree,
+                    st.f_bavail,
+                    st.f_files,
+                    st.f_ffree,
+                )
+            )
+        except Exception:
+            log("CRIUS_OUT:microvm bootstrap failed: %s | %s" % (exc, detail))
+        log("CRIUS_EXIT:127")
+        while True:
+            time.sleep(60)
+    try:
+        os.execv("/bin/sh", ["/bin/sh", "/crius-init"])
+    except Exception as exc:
+        log("CRIUS_OUT:microvm bootstrap exec failed: %s" % exc)
+        log("CRIUS_EXIT:127")
+        while True:
+            time.sleep(60)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"##;
+
+const GUEST_IN_MEMORY_BOOTSTRAP_SCRIPT: &str = r##"#!/usr/bin/env python3
+import ctypes
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import traceback
+
+PORT = 1025
+
+
+def recv_exact(conn, count):
+    chunks = []
+    remaining = count
+    while remaining > 0:
+        data = conn.recv(remaining)
+        if not data:
+            raise EOFError("unexpected EOF")
+        chunks.append(data)
+        remaining -= len(data)
+    return b"".join(chunks)
+
+
+def write_kmsg(level, message):
+    try:
+        fd = os.open("/dev/kmsg", os.O_WRONLY)
+        try:
+            os.write(fd, ("<%d>%s\n" % (level, message)).encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def log(message):
+    write_kmsg(2, message)
+
+
+def main():
+    sock = None
+    for _ in range(400):
+        candidate = None
+        try:
+            candidate = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+            candidate.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            candidate.bind((socket.VMADDR_CID_ANY, PORT))
+            candidate.listen(4)
+            sock = candidate
+            break
+        except OSError:
+            if candidate is not None:
+                try:
+                    candidate.close()
+                except Exception:
+                    pass
+            time.sleep(0.025)
+    if sock is None:
+        log("CRIUS_OUT:microvm bootstrap failed to bind vsock port")
+        log("CRIUS_EXIT:127")
+        return 1
+    sock.settimeout(15.0)
+    conn = None
+    files = {}
+    try:
+        conn, _ = sock.accept()
+        conn.settimeout(15.0)
+        count = struct.unpack(">I", recv_exact(conn, 4))[0]
+        for _ in range(count):
+            path_len = struct.unpack(">I", recv_exact(conn, 4))[0]
+            rel = recv_exact(conn, path_len).decode("utf-8")
+            _mode = struct.unpack(">I", recv_exact(conn, 4))[0]
+            data_len = struct.unpack(">I", recv_exact(conn, 4))[0]
+            data = recv_exact(conn, data_len) if data_len else b""
+            files[rel.lstrip("/")] = data
+        conn.close()
+        conn = None
+        sock.close()
+        sock = None
+    except Exception as exc:
+        detail = traceback.format_exc().replace("\n", " | ")
+        log("CRIUS_OUT:microvm bootstrap failed: %s | %s" % (exc, detail))
+        log("CRIUS_EXIT:127")
+        while True:
+            time.sleep(60)
+    try:
+        raw = files.get("crius-runtime.json")
+        if raw is None:
+            raise RuntimeError("missing crius-runtime.json payload")
+        cfg = json.loads(raw.decode("utf-8"))
+        env = dict(os.environ)
+        env["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+        env["HOME"] = "/root"
+        for pair in cfg.get("env") or []:
+            if isinstance(pair, list) and len(pair) == 2:
+                key = str(pair[0])
+                value = str(pair[1])
+                if key and all(ch.isalnum() or ch == "_" for ch in key):
+                    env[key] = value
+        hostname = cfg.get("hostname")
+        if hostname:
+            try:
+                libc = ctypes.CDLL(None, use_errno=True)
+                raw_host = str(hostname).encode()
+                libc.sethostname(raw_host, len(raw_host))
+            except Exception:
+                pass
+            try:
+                os.makedirs("/etc", exist_ok=True)
+                with open("/etc/hostname", "w") as f:
+                    f.write("%s\n" % hostname)
+            except Exception:
+                pass
+        net = cfg.get("network")
+        if net:
+            ip_bin = shutil.which("ip", path=env["PATH"]) or "/usr/sbin/ip"
+            script = "link set lo up\nlink set eth0 up\naddr add %s/%s dev eth0\nroute add default via %s\n" % (
+                net.get("ip", ""),
+                net.get("prefix", ""),
+                net.get("gateway", ""),
+            )
+            try:
+                subprocess.run(
+                    [ip_bin, "-batch", "-"],
+                    input=script.encode(),
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                )
+            except Exception:
+                pass
+        resolv = cfg.get("resolv_conf")
+        if resolv:
+            try:
+                os.makedirs("/etc", exist_ok=True)
+                with open("/etc/resolv.conf", "w") as f:
+                    f.write(resolv)
+            except Exception:
+                pass
+        mounts = cfg.get("mounts") or []
+        if mounts:
+            libc = ctypes.CDLL(None, use_errno=True)
+            for mount in mounts:
+                tag = str(mount.get("tag", ""))
+                dest = str(mount.get("destination", ""))
+                read_only = bool(mount.get("read_only"))
+                try:
+                    os.makedirs(dest, exist_ok=True)
+                except Exception as exc:
+                    log("CRIUS_MOUNT_FAIL:%s:%s:mkdir:%s" % (tag, dest, exc))
+                    continue
+                flags = 1 if read_only else 0
+                ret = libc.mount(tag.encode(), dest.encode(), b"virtiofs", flags, None)
+                if ret != 0:
+                    log("CRIUS_MOUNT_FAIL:%s:%s:errno=%d" % (tag, dest, ctypes.get_errno()))
+                else:
+                    log("CRIUS_MOUNT_OK:%s:%s" % (tag, dest))
+        wd = cfg.get("working_dir")
+        if not isinstance(wd, str) or not wd or not os.path.isdir(wd):
+            wd = "/"
+        agent = "/crius-agent.py"
+        python_bin = shutil.which("python3", path=env["PATH"]) or "/usr/bin/python3"
+        if os.path.isfile(agent) and os.path.exists(python_bin):
+            try:
+                subprocess.Popen(
+                    [python_bin, agent],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    cwd=wd,
+                    env=env,
+                )
+            except Exception:
+                pass
+        argv = cfg.get("argv") or ["/bin/sh"]
+        if not isinstance(argv, list) or not argv:
+            argv = ["/bin/sh"]
+        argv = [str(item) for item in argv]
+        rc = 127
+        try:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                cwd=wd,
+                env=env,
+            )
+            fd = os.open("/dev/kmsg", os.O_WRONLY)
+            try:
+                for raw_line in iter(proc.stdout.readline, b""):
+                    line = raw_line.rstrip(b"\r\n")
+                    try:
+                        os.write(fd, b"<2>CRIUS_OUT:" + line + b"\n")
+                    except Exception:
+                        pass
+            finally:
+                os.close(fd)
+            rc = proc.wait()
+        except Exception as exc:
+            log("CRIUS_OUT:microvm init failed: %s" % exc)
+            rc = 127
+        log("CRIUS_EXIT:%d" % rc)
+        while True:
+            time.sleep(60)
+    except Exception as exc:
+        detail = traceback.format_exc().replace("\n", " | ")
+        log("CRIUS_OUT:microvm bootstrap failed: %s | %s" % (exc, detail))
+        log("CRIUS_EXIT:127")
+        while True:
+            time.sleep(60)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"##;
+
 const GUEST_POWER_COMMAND_SCRIPT: &str = r#"#!/bin/sh
 # Minimal power command helper for the crius microvm init environment.
 printf '<2>CRIUS_EXIT:0\n' > /dev/kmsg 2>/dev/null || true
 exit 0
 "#;
+
+/// 从本地镜像构建通用基础 cpio initramfs（供 bench/网络 fast path 共享）。
+pub fn build_microvm_base_initramfs(
+    image_ref: &str,
+    image_storage_root: &Path,
+    state_db_path: Option<&Path>,
+    snapshotter_name: &str,
+    output_path: &Path,
+) -> Result<()> {
+    if image_ref.trim().is_empty() {
+        bail!("image reference must not be empty");
+    }
+    if output_path.as_os_str().is_empty() {
+        bail!("output path must not be empty");
+    }
+    let cached_rootfs = crate::runtime::ensure_microvm_cached_rootfs(
+        image_storage_root,
+        state_db_path,
+        image_ref,
+        snapshotter_name,
+    )?;
+    write_guest_bootstrap_files(&cached_rootfs)?;
+    let parent = output_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    fs::create_dir_all(&parent).with_context(|| {
+        format!(
+            "failed to create microvm base initramfs directory {}",
+            parent.display()
+        )
+    })?;
+    let file_name = output_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("invalid microvm base initramfs output path {}", output_path.display()))?
+        .to_string_lossy()
+        .into_owned();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_path = parent.join(format!(
+        ".{file_name}.tmp-{}-{}",
+        std::process::id(),
+        nanos
+    ));
+    let result = (|| -> Result<()> {
+        build_initramfs_archive(&cached_rootfs, &temp_path)?;
+        let mut permissions = fs::metadata(&temp_path)?.permissions();
+        permissions.set_mode(0o644);
+        fs::set_permissions(&temp_path, permissions)?;
+        fs::rename(&temp_path, output_path).with_context(|| {
+            format!(
+                "failed to publish microvm base initramfs {}",
+                output_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    log::info!(
+        "Built microvm base initramfs {} from image {} (rootfs {})",
+        output_path.display(),
+        image_ref,
+        cached_rootfs.display()
+    );
+    Ok(())
+}
+
+fn write_guest_bootstrap_files(rootfs_dir: &Path) -> Result<()> {
+    for (name, content) in [
+        ("crius-bootstrap", GUEST_BOOTSTRAP_WRAPPER),
+        ("crius-bootstrap.py", GUEST_IN_MEMORY_BOOTSTRAP_SCRIPT),
+    ] {
+        let path = rootfs_dir.join(name);
+        let _ = fs::remove_file(&path);
+        fs::write(&path, content)
+            .with_context(|| format!("failed to write guest bootstrap file {}", path.display()))?;
+        let mut permissions = fs::metadata(&path)?.permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions)?;
+    }
+    write_guest_agent_script(rootfs_dir)?;
+    write_guest_power_commands(rootfs_dir)?;
+    Ok(())
+}
+
+fn bootstrap_initramfs_cache_tag() -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in b"v2:"
+        .iter()
+        .copied()
+        .chain(GUEST_BOOTSTRAP_WRAPPER.bytes())
+        .chain(GUEST_IN_MEMORY_BOOTSTRAP_SCRIPT.bytes())
+        .chain(GUEST_AGENT_SCRIPT.bytes())
+        .chain(GUEST_POWER_COMMAND_SCRIPT.bytes())
+    {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn ensure_microvm_bootstrap_base_initramfs(cached_rootfs: &Path) -> Result<PathBuf> {
+    write_guest_bootstrap_files(cached_rootfs)?;
+    let parent = cached_rootfs.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "cached microvm rootfs {} has no parent directory",
+            cached_rootfs.display()
+        )
+    })?;
+    let cache_tag = bootstrap_initramfs_cache_tag();
+    let cache_path = parent.join(format!("rootfs-initramfs-{cache_tag}.cpio"));
+    if cache_path.is_file() {
+        return Ok(cache_path);
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let temp_path = parent.join(format!(
+        "rootfs-initramfs.tmp-{}-{}",
+        std::process::id(),
+        nanos
+    ));
+    let result = (|| -> Result<()> {
+        build_initramfs_archive(cached_rootfs, &temp_path)?;
+        match fs::rename(&temp_path, &cache_path) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = fs::remove_file(&temp_path);
+                if cache_path.is_file() {
+                    Ok(())
+                } else {
+                    Err(err).with_context(|| {
+                        format!(
+                            "failed to publish cached microvm base initramfs {}",
+                            cache_path.display()
+                        )
+                    })
+                }
+            }
+        }
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
+    }
+    log::info!(
+        "Prepared cached microvm base initramfs {}",
+        cache_path.display()
+    );
+    Ok(cache_path)
+}
+
+fn build_bootstrap_config_json(
+    config: &ContainerConfig,
+    hostname: Option<&str>,
+    network: Option<&crate::network::microvm::MicrovmNetworkConfig>,
+    mounts: &[CloudHypervisorMount],
+) -> Result<serde_json::Value> {
+    let mut argv = config.command.clone();
+    argv.extend(config.args.iter().cloned());
+    if argv.is_empty() {
+        argv.push("/bin/sh".to_string());
+    }
+    let mounts_json: Vec<serde_json::Value> = mounts
+        .iter()
+        .enumerate()
+        .map(|(index, mount)| {
+            serde_json::json!({
+                "tag": format!("criusfs{index}"),
+                "destination": mount.destination.display().to_string(),
+                "read_only": mount.read_only,
+            })
+        })
+        .collect();
+    let network_json = network.map(|network| {
+        serde_json::json!({
+            "ip": network.ip,
+            "prefix": network.prefix,
+            "gateway": network.gateway,
+        })
+    });
+    let resolv_conf = if network.is_some() {
+        fs::read_to_string("/etc/resolv.conf")
+            .ok()
+            .filter(|content| !content.trim().is_empty())
+    } else {
+        None
+    };
+    Ok(serde_json::json!({
+        "argv": argv,
+        "env": config.env.iter().map(|(key, value)| vec![key.clone(), value.clone()]).collect::<Vec<_>>(),
+        "working_dir": config.working_dir.as_ref().map(|path| path.display().to_string()),
+        "hostname": hostname,
+        "network": network_json,
+        "mounts": mounts_json,
+        "resolv_conf": resolv_conf,
+    }))
+}
+
+fn write_bootstrap_config_payload(
+    config_json: &serde_json::Value,
+    payload_path: &Path,
+) -> Result<()> {
+    let data = serde_json::to_vec(config_json).with_context(|| {
+        "failed to encode microvm bootstrap runtime config"
+    })?;
+    let path = b"crius-runtime.json";
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_be_bytes());
+    payload.extend_from_slice(&(path.len() as u32).to_be_bytes());
+    payload.extend_from_slice(path);
+    payload.extend_from_slice(&0o644u32.to_be_bytes());
+    payload.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&data);
+    fs::write(payload_path, payload).with_context(|| {
+        format!(
+            "failed to write microvm bootstrap payload {}",
+            payload_path.display()
+        )
+    })?;
+    Ok(())
+}
 
 fn write_guest_power_commands(rootfs_dir: &Path) -> Result<()> {
     for (directory, required) in [
